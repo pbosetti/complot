@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
 
 PackageIdentifier: pbosetti.complot
-PackageVersion: "0.1.0"
+PackageVersion: "0.3.1"
 PackageLocale: en-US
 Publisher: Paolo Bosetti
 PublisherUrl: https://github.com/pbosetti
@@ -16,6 +16,6 @@ Tags:
   - plotting
   - cli
   - real-time
-ReleaseNotesUrl: https://github.com/pbosetti/complot/releases/tag/v0.2.3
+ReleaseNotesUrl: https://github.com/pbosetti/complot/releases/tag/v0.3.1
 ManifestType: defaultLocale
 ManifestVersion: 1.28.0
