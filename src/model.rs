@@ -6,6 +6,7 @@ use egui_plot::PlotPoint;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 /// Aesthetic mapping from CSV columns to plot aesthetics.
 ///
@@ -49,6 +50,62 @@ impl Aes {
       }
     }
     Ok(aes)
+  }
+
+  /// Takes `col` out of y, after it was given to x, g or z. If y would be
+  /// empty, it becomes `old`, the column that aesthetic had, unless that is `col`.
+  pub fn release_y(&mut self, col: &str, old: Option<String>) {
+    let rest: Vec<String> = self
+      .y
+      .iter()
+      .filter(|c| c.as_str() != col)
+      .cloned()
+      .collect();
+    if !rest.is_empty() {
+      self.y = rest;
+    } else if let Some(old) = old.filter(|o| o != col) {
+      self.y = vec![old];
+    }
+  }
+
+  /// The mapping as command-line options, e.g. `x=t y=a,b g=s`, for pasting
+  /// into a shell. Names that are not plain are written as their 1-based
+  /// position in `columns`. `None` if y is empty or a column is not in `columns`.
+  pub fn to_spec(&self, columns: &[String]) -> Option<String> {
+    if self.y.is_empty() {
+      return None;
+    }
+    let text = |r: &str| -> Option<String> {
+      let i = columns.iter().position(|c| c == r)?;
+      let plain = !r.is_empty() && r.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c));
+      [plain.then(|| r.to_string()), Some((i + 1).to_string())]
+        .into_iter()
+        .flatten()
+        .find(|t| column_index(columns, columns.len(), t) == Ok(i))
+    };
+    let mut parts = Vec::new();
+    if let Some(x) = &self.x {
+      parts.push(format!("x={}", text(x)?));
+    }
+    let ys: Vec<String> = self.y.iter().map(|y| text(y)).collect::<Option<_>>()?;
+    parts.push(format!("y={}", ys.join(",")));
+    if let Some(g) = &self.g {
+      parts.push(format!("g={}", text(g)?));
+    }
+    if let Some(z) = &self.z {
+      parts.push(format!("z={}", text(z)?));
+    }
+    Some(parts.join(" "))
+  }
+}
+
+/// The name of column `i` if it is non-empty and first at position `i`, else its 1-based number.
+fn column_ref(names: &[String], i: usize) -> String {
+  match names.get(i) {
+    Some(name) if !name.is_empty() && names.iter().position(|n| n == name) == Some(i) => {
+      name.clone()
+    }
+    _ => (i + 1).to_string(),
   }
 }
 
@@ -122,6 +179,31 @@ pub struct Series {
   pub sorted: bool,
 }
 
+/// Rows kept for remapping; the oldest are dropped beyond this.
+const RAW_MAX: usize = 1_000_000;
+
+/// A data row or a single point, kept so that a new mapping can redraw it.
+#[derive(Debug)]
+enum Raw {
+  Row {
+    names: Arc<Vec<String>>,
+    sep: Sep,
+    line: Box<str>,
+  },
+  Point(Box<RowPoint>),
+}
+
+/// Appends `item`, dropping the oldest entries so that at most `max` remain.
+fn keep(raw: &mut VecDeque<Raw>, item: Raw, max: usize) {
+  if max == 0 {
+    return;
+  }
+  while raw.len() >= max {
+    raw.pop_front();
+  }
+  raw.push_back(item);
+}
+
 /// Everything a plot server knows, shared between network threads and GUI.
 #[derive(Debug, Default)]
 pub struct PlotState {
@@ -157,6 +239,12 @@ pub struct PlotState {
   pub version: u64,
   /// Series name to position in `series`.
   index: HashMap<String, usize>,
+  /// True once a client has sent `--aes`; the mapping is then fixed.
+  client_aes: bool,
+  /// Rows and points of the plot, kept so that a remap can redraw them.
+  raw: VecDeque<Raw>,
+  /// Column names of the latest row; empty before any CSV row.
+  columns: Arc<Vec<String>>,
 }
 
 impl PlotState {
@@ -166,9 +254,107 @@ impl PlotState {
   }
 
   /// Replaces the aesthetic mapping; chunks re-resolve their columns on the next row.
+  /// The mapping is then fixed by the client, so the rows are not kept.
   pub fn set_aes(&mut self, aes: Aes) {
     self.aes = aes;
     self.aes_rev += 1;
+    self.client_aes = true;
+    self.raw = VecDeque::new();
+  }
+
+  /// Replaces the mapping chosen in the window and redraws the kept rows with it.
+  /// Does nothing if a client set the mapping, since the rows are not kept then.
+  pub fn remap(&mut self, aes: Aes) {
+    if self.client_aes {
+      return;
+    }
+    if self.aes.z.is_some() && aes.z.is_none() && self.kind == Kind::ThreeD {
+      self.kind = Kind::Xy;
+    }
+    self.aes = aes;
+    self.aes_rev += 1;
+    self.replay();
+  }
+
+  /// Redraws the kept rows and points under the current mapping.
+  fn replay(&mut self) {
+    let raw = std::mem::take(&mut self.raw);
+    self.clear();
+    // The resolution of the last row, reused while its names are the same.
+    let mut cache: Option<(Arc<Vec<String>>, Resolved)> = None;
+    for item in &raw {
+      match item {
+        Raw::Row { names, sep, line } => {
+          let fields = split_fields(line, *sep);
+          if !cache.as_ref().is_some_and(|(n, _)| Arc::ptr_eq(n, names)) {
+            match resolve_labels(self, names, fields.len()) {
+              Ok(r) => cache = Some((names.clone(), r)),
+              Err(_) => {
+                self.skipped += 1;
+                continue;
+              }
+            }
+          }
+          if let Some((_, r)) = &cache {
+            let _ = map_row(self, r, &fields, line, Sink::Plot);
+          }
+        }
+        Raw::Point(p) => {
+          let _ = self.push_point(&p.series, p.x, p.y, p.z);
+        }
+      }
+    }
+    self.raw = raw;
+  }
+
+  /// Appends a point that came from a client, kept so that a remap redraws it.
+  pub fn add_point(
+    &mut self,
+    series: &str,
+    x: Option<f64>,
+    y: f64,
+    z: Option<f64>,
+  ) -> Result<(), String> {
+    if !self.client_aes {
+      let point = RowPoint {
+        series: series.to_string(),
+        x,
+        y,
+        z,
+      };
+      keep(&mut self.raw, Raw::Point(Box::new(point)), RAW_MAX);
+    }
+    self.push_point(series, x, y, z)
+  }
+
+  /// Column names as the window shows them: the name if it is non-empty and
+  /// first at its position, else the 1-based position.
+  pub fn columns(&self) -> Vec<String> {
+    (0..self.columns.len())
+      .map(|i| column_ref(&self.columns, i))
+      .collect()
+  }
+
+  /// The mapping in effect, with every column written out as in `columns()`.
+  /// `None` if a client set the mapping or no CSV row has arrived yet.
+  pub fn mapping(&self) -> Option<Aes> {
+    if self.client_aes || self.columns.is_empty() {
+      return None;
+    }
+    let refs = self.columns();
+    let aes = match resolve(&self.aes, &refs, refs.len(), 0) {
+      Ok(r) => {
+        let name = |i: usize| refs[i].clone();
+        Aes {
+          x: r.x.map(name),
+          y: r.ys.iter().map(|&i| name(i)).collect(),
+          g: r.g.map(name),
+          z: r.z.map(name),
+        }
+      }
+      Err(_) => self.aes.clone(),
+    };
+    Some(aes)
   }
 
   /// Appends a point to a named series, creating the series on first use.
@@ -207,10 +393,11 @@ impl PlotState {
     Ok(())
   }
 
-  /// Removes all series; settings, type, header and labels are kept.
+  /// Removes all series and kept rows; settings, type, header and labels are kept.
   pub fn clear(&mut self) {
     self.series.clear();
     self.index.clear();
+    self.raw.clear();
     self.skipped = 0;
     self.version += 1;
   }
@@ -423,6 +610,12 @@ pub struct Chunk {
   frame_base: Option<u64>,
   /// Set by a `#clear` directive, until `take_cleared` reads it.
   cleared: bool,
+  /// Column names of the rows, as set by the last re-resolution.
+  names: Arc<Vec<String>>,
+  /// Rows of the frame being received, kept for a remap.
+  staged_raw: VecDeque<Raw>,
+  /// `state.aes_rev` when the first row of the frame was staged.
+  staged_rev: u64,
 }
 
 impl Chunk {
@@ -462,26 +655,25 @@ impl Chunk {
     // Take the cached resolution and put it back after mapping, so that
     // a failed resolution is never cached.
     let resolved = match self.resolved.take() {
-      Some(r) if r.rev == state.aes_rev => r,
+      Some(r) if r.rev == state.aes_rev => Ok(r),
       _ => {
         let n = fields.len();
-        let names = column_names(self.header.as_deref(), state.header.as_deref(), n);
-        match resolve(&state.aes, &names, n, state.aes_rev) {
-          Ok(r) => {
-            state.x_label = r.x_name.clone().unwrap_or_else(|| "index".to_string());
-            state.y_label = if r.y_names.len() == 1 {
-              r.y_names[0].clone()
-            } else {
-              String::new()
-            };
-            state.z_label = r.z_name.clone().unwrap_or_default();
-            r
-          }
-          Err(e) => {
-            state.skipped += 1;
-            return Err(e);
-          }
+        // The names its rows were kept with must stay when only the mapping changed: another
+        // connection may have replaced the shared header since.
+        if state.client_aes || self.names.len() < n {
+          self.set_names(state, n);
         }
+        resolve_labels(state, &self.names, n)
+      }
+    };
+    if !state.client_aes {
+      self.keep_row(state, sep, line);
+    }
+    let resolved = match resolved {
+      Ok(r) => r,
+      Err(e) => {
+        state.skipped += 1;
+        return Err(e);
       }
     };
     let sink = if self.frames {
@@ -510,18 +702,63 @@ impl Chunk {
     self.end_frame(state);
   }
 
+  /// Sets the column names of rows of `n` fields: this chunk's header, padded
+  /// with 1-based numbers, shared with `state.columns` if they are equal.
+  fn set_names(&mut self, state: &PlotState, n: usize) {
+    let mut names = column_names(self.header.as_deref(), state.header.as_deref(), n);
+    names.extend((names.len()..n).map(|i| (i + 1).to_string()));
+    self.names = if *state.columns == names {
+      state.columns.clone()
+    } else {
+      Arc::new(names)
+    };
+  }
+
+  /// Keeps a data row for a remap, in the frame being received if there is one.
+  fn keep_row(&mut self, state: &mut PlotState, sep: Sep, line: &str) {
+    if !Arc::ptr_eq(&state.columns, &self.names) {
+      state.columns = self.names.clone();
+    }
+    let row = Raw::Row {
+      names: self.names.clone(),
+      sep,
+      line: line.into(),
+    };
+    if self.frames {
+      if self.staged_raw.is_empty() {
+        self.staged_rev = state.aes_rev;
+        // A remap since the last frame has recounted the skipped rows.
+        self.frame_base = Some(state.skipped);
+      }
+      keep(&mut self.staged_raw, row, RAW_MAX);
+    } else {
+      keep(&mut state.raw, row, RAW_MAX);
+    }
+  }
+
   /// Replaces the plot's data with the staged frame. An empty frame changes nothing.
   fn end_frame(&mut self, state: &mut PlotState) {
-    // Rows of this frame rejected while it was received; `clear` would lose them.
-    let rejected = state
-      .skipped
-      .saturating_sub(self.frame_base.unwrap_or(state.skipped));
-    if !self.staged.is_empty() {
-      state.clear();
-      state.skipped = rejected;
-      for p in self.staged.drain(..) {
-        // A refused point is counted in `state.skipped`, as any other is.
-        let _ = state.push_point(&p.series, p.x, p.y, p.z);
+    let rows = std::mem::take(&mut self.staged_raw);
+    if !rows.is_empty() && !state.client_aes && self.staged_rev != state.aes_rev {
+      // The mapping changed while this frame was received: show it in the new one.
+      self.staged.clear();
+      state.raw = rows;
+      state.replay();
+    } else {
+      // Rows of this frame rejected while it was received; `clear` would lose them.
+      let rejected = state
+        .skipped
+        .saturating_sub(self.frame_base.unwrap_or(state.skipped));
+      if !self.staged.is_empty() {
+        state.clear();
+        state.skipped = rejected;
+        for p in self.staged.drain(..) {
+          // A refused point is counted in `state.skipped`, as any other is.
+          let _ = state.push_point(&p.series, p.x, p.y, p.z);
+        }
+      }
+      if !state.client_aes && !rows.is_empty() {
+        state.raw = rows;
       }
     }
     self.frame_base = Some(state.skipped);
@@ -535,7 +772,9 @@ impl Chunk {
     self.sep = None;
     self.header = None;
     self.resolved = None;
+    self.names = Arc::default();
     self.staged.clear();
+    self.staged_raw.clear();
     self.frame_base = None;
     if !names.is_empty() {
       state.header = Some(names.clone());
@@ -675,6 +914,19 @@ fn column_names(chunk: Option<&[String]>, last: Option<&[String]>, n: usize) -> 
     (None, Some(h)) if h.len() == n => h.to_vec(),
     _ => (1..=n).map(|i| i.to_string()).collect(),
   }
+}
+
+/// Resolves the mapping for rows of `n` fields named `names`, and sets the axis labels from it.
+fn resolve_labels(state: &mut PlotState, names: &[String], n: usize) -> Result<Resolved, String> {
+  let r = resolve(&state.aes, names, n, state.aes_rev)?;
+  state.x_label = r.x_name.clone().unwrap_or_else(|| "index".to_string());
+  state.y_label = if r.y_names.len() == 1 {
+    r.y_names[0].clone()
+  } else {
+    String::new()
+  };
+  state.z_label = r.z_name.clone().unwrap_or_default();
+  Ok(r)
 }
 
 /// Column index of a reference: an exact name first, then a 1-based index.
@@ -1889,5 +2141,314 @@ mod tests {
     let mut state = PlotState::new();
     feed(&mut state, &["t,v", "0,1", "", "1,2", ""]);
     assert_eq!(points(&state, "v"), [(0.0, 1.0), (1.0, 2.0)]);
+  }
+
+  #[test]
+  fn remap_redraws_existing_rows() {
+    let mut state = PlotState::new();
+    feed(&mut state, &["t,a,b", "0,1,2", "1,3,4"]);
+    assert_eq!(names(&state), ["a", "b"]);
+    state.remap(aes("x=t y=b"));
+    assert_eq!(names(&state), ["b"]);
+    assert_eq!(points(&state, "b"), [(0.0, 2.0), (1.0, 4.0)]);
+    assert_eq!(state.x_label, "t");
+    assert_eq!(state.y_label, "b");
+    assert_eq!(state.aes_rev, 1);
+  }
+
+  #[test]
+  fn text_column_is_grouped_by_releasing_it_from_y() {
+    let mut state = PlotState::new();
+    let mut chunk = Chunk::new();
+    for line in ["t,sensor,temp", "0,s1,20", "1,s2,21"] {
+      let _ = chunk.ingest(&mut state, line);
+    }
+    // Every row has a text value in y, so all are rejected.
+    assert!(state.series.is_empty());
+    assert_eq!(state.skipped, 2);
+    let mut mapping = state.mapping().unwrap();
+    assert_eq!(mapping.y, ["sensor", "temp"]);
+    mapping.release_y("sensor", None);
+    mapping.g = Some("sensor".to_string());
+    state.remap(mapping);
+    assert_eq!(names(&state), ["s1", "s2"]);
+    assert_eq!(points(&state, "s1"), [(0.0, 20.0)]);
+    assert_eq!(points(&state, "s2"), [(1.0, 21.0)]);
+    assert_eq!(state.skipped, 0);
+  }
+
+  #[test]
+  fn rows_after_a_remap_use_the_new_mapping_once() {
+    let mut state = PlotState::new();
+    let mut chunk = Chunk::new();
+    chunk.ingest(&mut state, "t,a,b").unwrap();
+    chunk.ingest(&mut state, "0,1,2").unwrap();
+    state.remap(aes("x=t y=b"));
+    chunk.ingest(&mut state, "1,3,4").unwrap();
+    assert_eq!(points(&state, "b"), [(0.0, 2.0), (1.0, 4.0)]);
+    assert!(state.series.iter().all(|s| s.name != "a"));
+  }
+
+  #[test]
+  fn each_chunk_replays_with_its_own_header_and_separator() {
+    let mut state = PlotState::new();
+    feed(&mut state, &["t,a", "0,1"]);
+    feed(&mut state, &["u\tb", "5\t9"]);
+    state.remap(aes("y=b"));
+    // The first chunk has no column b, so its row is rejected.
+    assert_eq!(names(&state), ["b"]);
+    // With y given and no x, x is the row index.
+    assert_eq!(points(&state, "b"), [(0.0, 9.0)]);
+    assert_eq!(state.skipped, 1);
+  }
+
+  #[test]
+  fn rows_that_fail_the_mapping_are_kept_for_a_later_remap() {
+    let mut state = PlotState::new();
+    state.remap(aes("y=zz"));
+    let mut chunk = Chunk::new();
+    chunk.ingest(&mut state, "t,a,b").unwrap();
+    assert!(chunk.ingest(&mut state, "0,1,2").is_err());
+    assert_eq!(state.skipped, 1);
+    state.remap(aes("x=t y=a"));
+    assert_eq!(points(&state, "a"), [(0.0, 1.0)]);
+    assert_eq!(state.skipped, 0);
+  }
+
+  #[test]
+  fn points_from_add_point_survive_a_remap() {
+    let mut state = PlotState::new();
+    state.add_point("p", None, 1.0, None).unwrap();
+    state.add_point("p", Some(5.0), 2.0, None).unwrap();
+    state.remap(Aes::default());
+    assert_eq!(names(&state), ["p"]);
+    assert_eq!(points(&state, "p"), [(0.0, 1.0), (5.0, 2.0)]);
+    // A point pushed without add_point is not kept.
+    state.push_point("q", None, 9.0, None).unwrap();
+    state.remap(Aes::default());
+    assert_eq!(names(&state), ["p"]);
+  }
+
+  #[test]
+  fn clear_and_the_clear_directive_drop_the_kept_rows() {
+    let mut state = PlotState::new();
+    feed(&mut state, &["t,a", "0,1"]);
+    state.add_point("p", None, 1.0, None).unwrap();
+    state.clear();
+    state.remap(Aes::default());
+    assert!(state.series.is_empty());
+
+    let mut chunk = Chunk::new();
+    for line in ["t,a", "0,1", "#clear"] {
+      chunk.ingest(&mut state, line).unwrap();
+    }
+    state.remap(Aes::default());
+    assert!(state.series.is_empty());
+  }
+
+  #[test]
+  fn a_remap_redraws_only_the_shown_frame() {
+    let mut state = PlotState::new();
+    let mut chunk = framed();
+    for line in ["t,a,b", "0,1,2", "", "5,6,7", ""] {
+      chunk.ingest(&mut state, line).unwrap();
+    }
+    state.remap(aes("x=t y=b"));
+    assert_eq!(names(&state), ["b"]);
+    assert_eq!(points(&state, "b"), [(5.0, 7.0)]);
+  }
+
+  #[test]
+  fn a_remap_in_mid_frame_shows_the_whole_frame_in_the_new_mapping() {
+    let mut state = PlotState::new();
+    let mut chunk = framed();
+    for line in ["t,a,b", "0,1,2", "", "5,6,7"] {
+      chunk.ingest(&mut state, line).unwrap();
+    }
+    state.remap(aes("x=t y=b"));
+    chunk.ingest(&mut state, "6,8,9").unwrap();
+    chunk.ingest(&mut state, "").unwrap();
+    assert_eq!(names(&state), ["b"]);
+    assert_eq!(points(&state, "b"), [(5.0, 7.0), (6.0, 9.0)]);
+    assert_eq!(state.skipped, 0);
+  }
+
+  #[test]
+  fn set_aes_turns_remapping_off_and_keeps_no_rows() {
+    let mut state = PlotState::new();
+    feed(&mut state, &["t,a,b", "0,1,2"]);
+    state.set_aes(aes("x=t"));
+    assert!(state.mapping().is_none());
+    assert!(state.raw.is_empty());
+    state.remap(aes("y=b"));
+    assert_eq!(names(&state), ["a", "b"]);
+    assert_eq!(state.aes, aes("x=t"));
+    feed(&mut state, &["1,3,4"]);
+    assert!(state.raw.is_empty());
+  }
+
+  #[test]
+  fn removing_z_from_a_3d_mapping_returns_to_xy() {
+    let mut state = PlotState::new();
+    feed(&mut state, &["t,a,c", "0,1,2"]);
+    state.remap(aes("x=t y=a z=c"));
+    state.set_type(PlotType::Points3d, None).unwrap();
+    assert_eq!(state.kind, Kind::ThreeD);
+    state.remap(aes("x=t y=a"));
+    assert_eq!(state.kind, Kind::Xy);
+    assert_eq!(points(&state, "a"), [(0.0, 1.0)]);
+    assert_eq!(zs(&state, "a"), None);
+  }
+
+  #[test]
+  fn index_as_x_with_explicit_y() {
+    let mut state = PlotState::new();
+    feed(&mut state, &["t,a,b", "0,1,2", "5,3,4"]);
+    state.remap(Aes {
+      y: vec!["b".to_string()],
+      ..Aes::default()
+    });
+    assert_eq!(points(&state, "b"), [(0.0, 2.0), (1.0, 4.0)]);
+    assert_eq!(state.x_label, "index");
+  }
+
+  #[test]
+  fn keep_drops_the_oldest_rows_beyond_max() {
+    let mut raw = VecDeque::new();
+    for i in 0..5 {
+      let row = Raw::Row {
+        names: Arc::new(Vec::new()),
+        sep: Sep::Comma,
+        line: i.to_string().into(),
+      };
+      keep(&mut raw, row, 3);
+    }
+    let lines: Vec<String> = raw
+      .iter()
+      .map(|r| match r {
+        Raw::Row { line, .. } => line.to_string(),
+        Raw::Point(_) => String::new(),
+      })
+      .collect();
+    assert_eq!(lines, ["2", "3", "4"]);
+    let point = Raw::Point(Box::new(RowPoint {
+      series: "p".to_string(),
+      x: None,
+      y: 0.0,
+      z: None,
+    }));
+    keep(&mut raw, point, 0);
+    assert_eq!(raw.len(), 3);
+  }
+
+  #[test]
+  fn mapping_writes_out_every_column_as_a_spec() {
+    let mut state = PlotState::new();
+    assert!(state.mapping().is_none());
+    feed(&mut state, &["t,a,b", "0,1,2"]);
+    let mapping = state.mapping().unwrap();
+    assert_eq!(mapping, aes("x=t y=a,b"));
+    assert_eq!(mapping.to_spec(&state.columns()).unwrap(), "x=t y=a,b");
+  }
+
+  #[test]
+  fn to_spec_quotes_unsafe_names_by_position() {
+    let columns: Vec<String> = ["t", "my col", "a$b", "x-1.2"].map(String::from).to_vec();
+    let mapping = Aes {
+      x: Some("t".to_string()),
+      y: vec!["my col".to_string(), "a$b".to_string()],
+      g: Some("x-1.2".to_string()),
+      z: None,
+    };
+    assert_eq!(mapping.to_spec(&columns).unwrap(), "x=t y=2,3 g=x-1.2");
+    let empty = Aes {
+      g: Some("t".to_string()),
+      ..Aes::default()
+    };
+    assert_eq!(empty.to_spec(&columns), None);
+    let unknown = Aes {
+      y: vec!["nope".to_string()],
+      ..Aes::default()
+    };
+    assert_eq!(unknown.to_spec(&columns), None);
+  }
+
+  #[test]
+  fn release_y_cases() {
+    let mut a = aes("y=a,b,c");
+    a.release_y("b", None);
+    assert_eq!(a.y, ["a", "c"]);
+    // Releasing the only column puts the old one back.
+    let mut a = aes("y=a");
+    a.release_y("a", Some("s".to_string()));
+    assert_eq!(a.y, ["s"]);
+    // With no old column, y stays as it was.
+    let mut a = aes("y=a");
+    a.release_y("a", None);
+    assert_eq!(a.y, ["a"]);
+    // The old column is not put back if it is the released one.
+    let mut a = aes("y=a");
+    a.release_y("a", Some("a".to_string()));
+    assert_eq!(a.y, ["a"]);
+    // A column that is not in y leaves y alone.
+    let mut a = aes("y=a,b");
+    a.release_y("z", None);
+    assert_eq!(a.y, ["a", "b"]);
+  }
+
+  #[test]
+  fn duplicate_header_names_are_shown_by_position() {
+    let mut state = PlotState::new();
+    feed(&mut state, &["t,a,a", "0,1,2"]);
+    assert_eq!(state.columns(), ["t", "a", "3"]);
+    assert_eq!(state.mapping().unwrap().y, ["a", "3"]);
+    state.remap(aes("x=t y=3"));
+    assert_eq!(points(&state, "a"), [(0.0, 2.0)]);
+  }
+
+  #[test]
+  fn a_live_chunk_keeps_its_names_across_a_remap() {
+    let mut state = PlotState::new();
+    feed(&mut state, &["t,a,b"]);
+    let mut live = Chunk::new();
+    live.ingest(&mut state, "0,1,2").unwrap();
+    feed(&mut state, &["u,c,d", "9,9,9"]);
+    live.ingest(&mut state, "1,3,4").unwrap();
+    state.remap(aes("x=t y=b"));
+    live.ingest(&mut state, "2,5,6").unwrap();
+    assert_eq!(points(&state, "b"), [(0.0, 2.0), (1.0, 4.0), (2.0, 6.0)]);
+  }
+
+  #[test]
+  fn a_short_row_after_a_remap_does_not_hide_columns() {
+    let mut state = PlotState::new();
+    let mut chunk = Chunk::new();
+    chunk.ingest(&mut state, "0,1,2").unwrap();
+    state.remap(aes("x=1 y=2"));
+    chunk.ingest(&mut state, "1,3").unwrap();
+    assert_eq!(state.columns(), ["1", "2", "3"]);
+  }
+
+  #[test]
+  fn clear_directive_forgets_the_names_of_the_chunk() {
+    let mut state = PlotState::new();
+    feed(&mut state, &["t,a,b", "0,1,2", "#clear", "u,c", "1,2"]);
+    assert_eq!(state.columns(), ["u", "c"]);
+  }
+
+  #[test]
+  fn a_remap_between_frames_keeps_the_skipped_count_right() {
+    let mut state = PlotState::new();
+    let mut chunk = framed();
+    for line in ["t,k,v", "0,s1,1", "1,s2,2", ""] {
+      let _ = chunk.ingest(&mut state, line);
+    }
+    assert_eq!(state.skipped, 2);
+    state.remap(aes("x=t y=v g=k"));
+    assert_eq!(state.skipped, 0);
+    for line in ["0,s1,1", "1,s2,bad", ""] {
+      let _ = chunk.ingest(&mut state, line);
+    }
+    assert_eq!(state.skipped, 1);
   }
 }

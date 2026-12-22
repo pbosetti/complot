@@ -170,7 +170,7 @@ pub fn handle_connection<R: BufRead, W: Write>(
         let result = {
           let mut st = lock(state);
           let before = st.accepted;
-          let result = st.push_point(g.as_deref().unwrap_or("y"), x, y, z);
+          let result = st.add_point(g.as_deref().unwrap_or("y"), x, y, z);
           added += st.accepted - before;
           if st.x_label.is_empty() {
             let label = if x.is_none() { "index" } else { "x" };

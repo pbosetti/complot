@@ -154,6 +154,24 @@ Columns are referenced by header name, or by 1-based index when no header name
 matches (`x=1 y=3`). Without an aesthetic, column 1 is x and every other column
 is a y series.
 
+### Choosing columns in the window
+
+A plot that receives CSV rows without `--aes` shows a strip above the plot, with
+a drop-down for x (or the row index), colour and z, and a check box per column
+for y: checking several columns plots one series each. A change redraws the rows
+already received. For example, to open two plots with no mapping and choose the
+columns of each in its window:
+
+```sh
+mycommand | complot - --create p1: p2:
+```
+
+The strip has a Copy --aes button, which copies the current mapping as an
+`--aes` option to reuse on the command line. The window keeps the latest
+1,000,000 rows of each plot in memory for remapping; older rows are dropped. Any
+`--aes`, even an empty one, turns the strip off for that plot. A plot that
+receives only points (`complot NAME -y V`) has no strip.
+
 ## Plot types
 
 | Type | Draws |
@@ -250,6 +268,9 @@ few graphical settings:
   a log axis; they are left out and counted in the status line.
 - Legend, grid, follow (auto-fit while data arrives), a per-series buffer
   limit for rolling windows, clearing the data and copying it as CSV.
+- A strip above the plot, shown when CSV rows arrive without `--aes`, to choose
+  the columns of x, y, colour and z (see
+  [Choosing columns in the window](#choosing-columns-in-the-window)).
 
 Large series (over 5,000 points) are decimated for drawing only; the stored
 data stays complete. Lines keep the first, last, minimum and maximum point of

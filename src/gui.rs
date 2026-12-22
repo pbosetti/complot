@@ -577,15 +577,66 @@ fn apply_follow(plot_ui: &mut PlotUi<'_>, request: Option<bool>) -> egui::Vec2b 
   }
 }
 
-/// The hint shown in place of the plot while there is no data, centred in `rect`.
-fn paint_waiting(ui: &egui::Ui, rect: egui::Rect, name: &str) {
+/// The hint shown in place of the plot while there is no data, centred in `rect`. When rows came
+/// in but none fits the mapping of the window, it asks for other columns instead.
+fn paint_waiting(ui: &egui::Ui, rect: egui::Rect, st: &PlotState, name: &str) {
+  let text = if st.mapping().is_some() && st.skipped > 0 {
+    "no row fits this mapping: choose the columns above".to_string()
+  } else {
+    format!("waiting for data…  complot {name} -y 1")
+  };
   ui.painter().text(
     rect.center(),
     egui::Align2::CENTER_CENTER,
-    format!("waiting for data…  complot {name} -y 1"),
+    text,
     egui::FontId::proportional(16.0),
     ui.visuals().weak_text_color(),
   );
+}
+
+/// Width of the column drop-downs of the mapping strip, and the characters their text may show.
+/// The text is cut to fit, since a longer one would stretch its drop-down over the strip.
+const STRIP_COMBO_WIDTH: f32 = 120.0;
+const STRIP_TEXT_CHARS: usize = 14;
+
+/// `text` cut to `STRIP_TEXT_CHARS` characters, the last one an ellipsis if it is cut.
+fn strip_text(text: &str) -> String {
+  if text.chars().count() <= STRIP_TEXT_CHARS {
+    text.to_string()
+  } else {
+    text
+      .chars()
+      .take(STRIP_TEXT_CHARS - 1)
+      .chain(['…'])
+      .collect()
+  }
+}
+
+/// A drop-down titled `label` that maps an aesthetic to one of `columns`, or to none of them, shown
+/// as `none`. Returns the choice picked now, if it differs from `current`. A `current` that is not
+/// in `columns` (it came from an earlier file) still shows, so that it can be seen and changed.
+fn column_combo(
+  ui: &mut egui::Ui,
+  label: &str,
+  none: &str,
+  columns: &[String],
+  current: Option<&str>,
+) -> Option<Option<String>> {
+  let mut picked = None;
+  ui.label(label);
+  egui::ComboBox::from_id_salt(label)
+    .width(STRIP_COMBO_WIDTH)
+    .truncate()
+    .selected_text(strip_text(current.unwrap_or(none)))
+    .show_ui(ui, |ui| {
+      for choice in std::iter::once(None).chain(columns.iter().map(|c| Some(c.as_str()))) {
+        let on = choice == current;
+        if ui.selectable_label(on, choice.unwrap_or(none)).clicked() && !on {
+          picked = Some(choice.map(String::from));
+        }
+      }
+    });
+  picked
 }
 
 /// Grid marks of a log axis over `bounds`, which are exponents. Whole decades get step 1 and the
@@ -811,8 +862,97 @@ impl PlotApp {
   /// Draws the window: the settings panel, then the plot and the note of a copy.
   fn draw(&mut self, ui: &mut egui::Ui) {
     self.side_panel(ui);
+    self.mapping_strip(ui);
     self.plot(ui);
     self.show_copy_note(ui.ctx());
+  }
+
+  /// The strip above the plot that maps CSV columns to aesthetics. It shows once rows have arrived
+  /// and no client set `--aes`. A change redraws the kept rows under the new mapping.
+  fn mapping_strip(&mut self, ui: &mut egui::Ui) {
+    let (mapping, columns) = {
+      let st = lock(&self.state);
+      match st.mapping() {
+        Some(mapping) => (mapping, st.columns()),
+        None => return,
+      }
+    };
+    let mut aes = mapping.clone();
+    let mut to_copy: Option<(String, egui::Pos2)> = None;
+    egui::Panel::top("mapping").show(ui, |ui| {
+      // One row that scrolls when narrow: a drop-down does not wrap inside a wrapped row.
+      egui::ScrollArea::horizontal().show(ui, |ui| {
+        ui.horizontal(|ui| {
+          if let Some(new) = column_combo(ui, "x", "index", &columns, aes.x.as_deref()) {
+            let old = std::mem::replace(&mut aes.x, new.clone());
+            if let Some(col) = new {
+              aes.release_y(&col, old);
+            }
+          }
+          // The popup stays open while several columns are checked, so it closes on outside clicks.
+          let mut toggled = None;
+          ui.label("y");
+          egui::ComboBox::from_id_salt("mapping_y")
+            .width(STRIP_COMBO_WIDTH)
+            .truncate()
+            .selected_text(strip_text(&aes.y.join(", ")))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show_ui(ui, |ui| {
+              // Columns of an earlier file may still be in y; only those on show count here.
+              let shown = columns.iter().filter(|c| aes.y.contains(c)).count();
+              for col in &columns {
+                let on = aes.y.contains(col);
+                let mut checked = on;
+                // The last checked column stays checked, so y is never empty.
+                let enabled = !(on && shown == 1);
+                let check = egui::Checkbox::new(&mut checked, col.as_str());
+                if ui.add_enabled(enabled, check).changed() {
+                  toggled = Some(col.clone());
+                }
+              }
+            });
+          if let Some(col) = toggled {
+            // Columns keep their order: a column is in y if it was, or if it is the one toggled.
+            aes.y = columns
+              .iter()
+              .filter(|c| aes.y.contains(c) != (**c == col))
+              .cloned()
+              .collect();
+          }
+          if let Some(new) = column_combo(ui, "colour", "none", &columns, aes.g.as_deref()) {
+            let old = std::mem::replace(&mut aes.g, new.clone());
+            if let Some(col) = new {
+              aes.release_y(&col, old);
+            }
+          }
+          if let Some(new) = column_combo(ui, "z", "none", &columns, aes.z.as_deref()) {
+            let old = std::mem::replace(&mut aes.z, new.clone());
+            if let Some(col) = new {
+              aes.release_y(&col, old);
+            }
+          }
+          let spec = aes.to_spec(&columns);
+          let button = ui
+            .add_enabled(spec.is_some(), egui::Button::new("Copy --aes"))
+            .on_hover_text("copy this mapping as a command-line option");
+          if button.clicked() {
+            to_copy = spec.map(|spec| (format!("--aes \"{spec}\""), button.rect.left_bottom()));
+          }
+        });
+      });
+    });
+    if let Some((text, at)) = to_copy {
+      ui.ctx().copy_text(text.clone());
+      self.copy_note = Some(CopyNote {
+        at,
+        text: format!("Copied {text}"),
+        since: ui.ctx().input(|i| i.time),
+      });
+    }
+    if aes != mapping {
+      lock(&self.state).remap(aes);
+      self.fit_request = true;
+    }
   }
 
   /// The side panel: the settings while it is open, else a narrow strip with a button.
@@ -1301,7 +1441,7 @@ impl PlotApp {
       });
 
       if total == 0 {
-        paint_waiting(ui, response.response.rect, name);
+        paint_waiting(ui, response.response.rect, st, name);
       }
       if let Some(at) = right_click_at(ui, &response.response) {
         frozen = Some(copy_snapshot(
@@ -1379,7 +1519,7 @@ impl PlotApp {
       });
 
       if total == 0 {
-        paint_waiting(ui, response.response.rect, name);
+        paint_waiting(ui, response.response.rect, st, name);
       }
       if let Some(at) = right_click_at(ui, &response.response) {
         frozen = Some(copy_snapshot(&response, at, st, None, [log_x, log_y]));
@@ -1438,7 +1578,7 @@ impl PlotApp {
       }
       dropped = drawn.dropped;
       if empty {
-        paint_waiting(ui, drawn.response.rect, &self.name);
+        paint_waiting(ui, drawn.response.rect, st, &self.name);
       }
     });
     self.set_decimated(ui, decimated);
@@ -1535,7 +1675,7 @@ impl eframe::App for PlotApp {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::model::PlotType;
+  use crate::model::{Aes, Chunk, PlotType};
   use egui_plot::{PlotMemory, PlotTransform};
 
   /// Time between frames, as at 60 Hz. Animations run on this clock.
@@ -1687,6 +1827,17 @@ mod tests {
       .center()
   }
 
+  /// Centre of the last text of `output` that reads `text`: a popup is painted over the rest, so
+  /// its items come last.
+  fn text_on_top_at(output: &egui::FullOutput, text: &str) -> egui::Pos2 {
+    texts(output)
+      .into_iter()
+      .rfind(|(t, _)| t == text)
+      .unwrap_or_else(|| panic!("no text '{text}' on screen"))
+      .1
+      .center()
+  }
+
   /// The texts of `output` that start with `prefix`.
   fn texts_starting(output: &egui::FullOutput, prefix: &str) -> Vec<String> {
     texts(output)
@@ -1737,6 +1888,16 @@ mod tests {
     PlotMemory::load(ctx, egui::Id::new(id))
       .expect("the plot was drawn")
       .transform()
+  }
+
+  /// A context and a plot fed the CSV `lines` with the window's own mapping.
+  fn csv_app(lines: &[&str]) -> (egui::Context, PlotApp) {
+    app_with(|st| {
+      let mut chunk = Chunk::new();
+      for line in lines {
+        let _ = chunk.ingest(st, line);
+      }
+    })
   }
 
   /// Runs `frames` frames of the whole window without input, and returns the output of the last.
@@ -3041,5 +3202,170 @@ mod tests {
     hist_log.log = [true, true, false];
     hist_log.hist_layout = HistLayout::Stack;
     shot("hist_log.png", &mut hist_log);
+  }
+
+  #[test]
+  fn mapping_strip_is_shown_only_for_csv_rows_without_client_aes() {
+    let has = |out: &egui::FullOutput| texts(out).iter().any(|(t, _)| t == "Copy --aes");
+    let (ctx, mut app) = setup("t");
+    assert!(!has(&whole_settled(&ctx, &mut app, 2)));
+    let (ctx, mut app) = csv_app(&["t,a,b", "0,1,2"]);
+    assert!(has(&whole_settled(&ctx, &mut app, 2)));
+    let (ctx, mut app) = csv_app(&["t,a,b", "0,1,2"]);
+    lock(&app.state).set_aes(Aes::parse("x=t").unwrap());
+    assert!(!has(&whole_settled(&ctx, &mut app, 2)));
+  }
+
+  #[test]
+  fn choosing_a_colour_in_the_strip_regroups_the_series() {
+    let (ctx, mut app) = csv_app(&["t,k,v", "0,1,10", "1,2,20", "2,1,11"]);
+    let shown = whole_settled(&ctx, &mut app, 3);
+    // The first "none" is the colour drop-down, which comes before z.
+    click_in(
+      &ctx,
+      &mut app,
+      text_at(&shown, "none"),
+      egui::PointerButton::Primary,
+    );
+    let open = whole_settled(&ctx, &mut app, 2);
+    click_in(
+      &ctx,
+      &mut app,
+      text_on_top_at(&open, "k"),
+      egui::PointerButton::Primary,
+    );
+    let st = lock(&app.state);
+    let names: Vec<&str> = st.series.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["1", "2"]);
+    assert_eq!(st.series[0].points.len(), 2);
+    assert_eq!(st.series[1].points.len(), 1);
+  }
+
+  #[test]
+  fn the_y_checkboxes_toggle_columns_and_keep_the_popup_open() {
+    let (ctx, mut app) = csv_app(&["t,k,v", "0,1,10", "1,2,20"]);
+    let shown = whole_settled(&ctx, &mut app, 3);
+    click_in(
+      &ctx,
+      &mut app,
+      text_at(&shown, "k, v"),
+      egui::PointerButton::Primary,
+    );
+    let open = whole_settled(&ctx, &mut app, 2);
+    click_in(
+      &ctx,
+      &mut app,
+      text_on_top_at(&open, "v"),
+      egui::PointerButton::Primary,
+    );
+    assert_eq!(lock(&app.state).mapping().unwrap().y, ["k"]);
+    // The popup is still open: its checkbox for v is still on screen.
+    let open = whole_settled(&ctx, &mut app, 2);
+    click_in(
+      &ctx,
+      &mut app,
+      text_on_top_at(&open, "v"),
+      egui::PointerButton::Primary,
+    );
+    assert_eq!(lock(&app.state).mapping().unwrap().y, ["k", "v"]);
+  }
+
+  /// Clicks the text `from` on the strip, then the item `to` of the popup it opens.
+  fn pick(ctx: &egui::Context, app: &mut PlotApp, from: &str, to: &str) {
+    let shown = whole_settled(ctx, app, 3);
+    click_in(
+      ctx,
+      app,
+      text_at(&shown, from),
+      egui::PointerButton::Primary,
+    );
+    let open = whole_settled(ctx, app, 2);
+    click_in(
+      ctx,
+      app,
+      text_on_top_at(&open, to),
+      egui::PointerButton::Primary,
+    );
+  }
+
+  #[test]
+  fn a_colour_missing_from_a_new_file_is_shown_and_can_be_removed() {
+    let (ctx, mut app) = csv_app(&["u,p,q", "0,1,2"]);
+    lock(&app.state).remap(Aes::parse("x=u y=p g=gone").unwrap());
+    assert!(lock(&app.state).series.is_empty());
+    pick(&ctx, &mut app, "gone", "none");
+    let st = lock(&app.state);
+    assert_eq!(st.aes.g, None);
+    assert_eq!(st.total_points(), 1);
+  }
+
+  #[test]
+  fn the_only_y_on_show_cannot_be_unchecked() {
+    let (ctx, mut app) = csv_app(&["t,b,c", "0,1,2"]);
+    lock(&app.state).remap(Aes::parse("x=t y=gone,b").unwrap());
+    pick(&ctx, &mut app, "gone, b", "b");
+    assert_eq!(lock(&app.state).aes.y, ["gone", "b"]);
+  }
+
+  #[test]
+  fn copy_aes_puts_the_mapping_on_the_clipboard() {
+    let (ctx, mut app) = csv_app(&["t,k,v", "0,1,10"]);
+    let shown = whole_settled(&ctx, &mut app, 3);
+    let released = click_in(
+      &ctx,
+      &mut app,
+      text_at(&shown, "Copy --aes"),
+      egui::PointerButton::Primary,
+    );
+    assert_eq!(copied(&released), [r#"--aes "x=t y=k,v""#]);
+  }
+
+  #[test]
+  fn rows_that_fit_no_mapping_ask_for_other_columns() {
+    let (ctx, mut app) = csv_app(&["t,sensor,temp", "0,s1,20"]);
+    let out = whole_settled(&ctx, &mut app, 3);
+    assert!(
+      texts(&out)
+        .iter()
+        .any(|(t, _)| t == "no row fits this mapping: choose the columns above")
+    );
+  }
+
+  /// The mapping strip at the usual and the minimum window size, rendered for a look. Writes
+  /// `strip-wide.png` and `strip-small.png` into the directory named by `COMPLOT_SHOTS`, if set.
+  #[test]
+  #[ignore = "writes PNG files: set COMPLOT_SHOTS and run with --ignored"]
+  fn mapping_strip_snapshot() {
+    let Some(dir) = std::env::var_os("COMPLOT_SHOTS").map(std::path::PathBuf::from) else {
+      return;
+    };
+    let rows: Vec<String> = std::iter::once("t,temp,pressure,humidity,flow,speed".to_string())
+      .chain((0..200).map(|i| {
+        let t = i as f64 * 0.05;
+        format!(
+          "{t},{},{},{},{},{}",
+          t.sin(),
+          2.0 + t.cos(),
+          0.5 * t.sin() + 1.0,
+          t * 0.1,
+          3.0 * (t * 0.5).cos()
+        )
+      }))
+      .collect();
+    let (_, mut app) = app_with(|st| {
+      let mut chunk = Chunk::new();
+      for row in &rows {
+        chunk.ingest(st, row).unwrap();
+      }
+    });
+    for (file, size) in [
+      ("strip-wide.png", egui::vec2(900.0, 560.0)),
+      ("strip-small.png", egui::vec2(480.0, 320.0)),
+    ] {
+      let image = crate::snapshot::snapshot(size, 2.0, 20, |ui| app.draw(ui));
+      image
+        .write_png(&dir.join(file))
+        .expect("the PNG is written");
+    }
   }
 }
