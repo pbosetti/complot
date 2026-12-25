@@ -42,6 +42,16 @@ const PALETTE: [egui::Color32; 10] = [
   egui::Color32::from_rgb(0xba, 0xb0, 0xac),
 ];
 
+/// Colours of cursors C1 and C2.
+const CURSOR_COLORS: [egui::Color32; 2] = [
+  egui::Color32::from_rgb(0xff, 0xb0, 0x00),
+  egui::Color32::from_rgb(0x00, 0xb4, 0xd8),
+];
+/// Screen points from a cursor or level line within which a press grabs it.
+const CURSOR_GRAB: f32 = 6.0;
+/// Width of the cursor and level lines, in screen points.
+const CURSOR_WIDTH: f32 = 2.0;
+
 /// Settings panel width when expanded, the default and the range it can be dragged over.
 const SETTINGS_DEFAULT: f32 = 210.0;
 const SETTINGS_MIN: f32 = 200.0;
@@ -74,7 +84,8 @@ pub fn run(
     .with_title(format!("complot — {name}"))
     .with_inner_size([900.0, 560.0])
     .with_min_inner_size([480.0, 320.0])
-    .with_app_id("complot");
+    .with_app_id("complot")
+    .with_icon(Arc::new(app_icon()));
   let options = eframe::NativeOptions {
     viewport,
     wgpu_options: wgpu_options(),
@@ -89,6 +100,13 @@ pub fn run(
     }),
   )
   .map_err(|e| e.to_string())
+}
+
+/// The window icon, compiled in so that complot stays a single file. Made by
+/// `assets/make_icon.py`.
+fn app_icon() -> egui::IconData {
+  eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+    .expect("the icon is a valid PNG")
 }
 
 /// The wgpu setup of the window.
@@ -158,6 +176,10 @@ struct CopyMenu {
   point: Option<(String, [f64; 2])>,
   /// (x, y) of the cursor.
   cursor: [f64; 2],
+  /// The click as a cursor is placed: fraction of the view width, y in plot coordinates.
+  place: [f64; 2],
+  /// The snapped series, if it is sorted, so that it can trigger.
+  trigger_series: Option<String>,
 }
 
 /// The note after a copy, drawn at the menu until [`COPY_NOTE_SECS`] have passed.
@@ -166,6 +188,69 @@ struct CopyNote {
   text: String,
   /// egui time of the copy.
   since: f64,
+}
+
+/// Direction in which a series must cross the trigger level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edge {
+  Rising,
+  Falling,
+  Either,
+}
+
+/// The trigger: series `series` crossing the level (y) of cursor C1 on `edge`. The crossing is
+/// held at the x of C1 on screen.
+#[derive(Clone, Debug, PartialEq)]
+struct Trigger {
+  series: String,
+  edge: Edge,
+}
+
+/// The cursors of the x–y plot and the trigger. As on an oscilloscope, a cursor stays at its place
+/// on screen while the view moves; [`cursors_in_view`] gives its x in the data.
+#[derive(Debug, Default)]
+struct Cursors {
+  /// C1 and C2: (fraction of the view width from its left, y in drawn coordinates). The series
+  /// are read at the x; the y is the level when C1 triggers.
+  at: [Option<[f64; 2]>; 2],
+  /// Set only while C1 is placed.
+  trigger: Option<Trigger>,
+  /// The line being dragged, while the primary button is held.
+  dragging: Option<Grab>,
+  /// Whether the trigger found no crossing with a full window after it, as of the last frame.
+  waiting: bool,
+  /// Whether follow was last turned off (Space, the Follow box): the trigger holds the view too,
+  /// as a scope's Stop does. Turning follow on runs it again.
+  stopped: bool,
+}
+
+/// A line of the cursors that the pointer can drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Grab {
+  /// The vertical line of cursor C1 (0) or C2 (1): moves its x.
+  Cursor(usize),
+  /// The horizontal line of the trigger level: moves the y of C1.
+  Level,
+}
+
+impl Grab {
+  /// The pointer shape over the line, which says how it moves.
+  fn icon(self) -> egui::CursorIcon {
+    match self {
+      Grab::Cursor(_) => egui::CursorIcon::ResizeHorizontal,
+      Grab::Level => egui::CursorIcon::ResizeVertical,
+    }
+  }
+}
+
+/// One entry of the legend drawn while cursors are placed: a dot and `text` in the body font, then
+/// `small` rows in a smaller font. `id` is the plot item a click on the entry hides or shows.
+#[derive(Debug, PartialEq)]
+struct LegendRow {
+  id: Option<egui::Id>,
+  color: egui::Color32,
+  text: String,
+  small: Vec<String>,
 }
 
 /// Settings and view state of one window. Settings live in memory only.
@@ -211,6 +296,8 @@ struct PlotApp {
   copy_menu: Option<CopyMenu>,
   /// The note of the last copy, while it is shown.
   copy_note: Option<CopyNote>,
+  /// Cursors and trigger of the x–y plot.
+  cursors: Cursors,
 }
 
 /// Locks the plot state. A poisoned lock is still used, since a panic cannot leave the data invalid.
@@ -708,6 +795,258 @@ fn sample_at(st: &PlotState, name: &str, at: [f64; 2], logs: [bool; 2]) -> Optio
   })
 }
 
+/// y of the points `pts`, sorted by x, at `x`: linear between the two points around `x`, exact at
+/// a point. `None` for no points or `x` outside the first..=last x.
+fn value_at(pts: &[PlotPoint], x: f64) -> Option<f64> {
+  let (first, last) = (pts.first()?, pts.last()?);
+  if x < first.x || x > last.x {
+    return None;
+  }
+  let i = pts.partition_point(|p| p.x < x);
+  let p1 = pts[i];
+  if p1.x == x {
+    return Some(p1.y);
+  }
+  // i > 0 here: x >= first.x and p1.x > x, so the first point is not past x.
+  let p0 = pts[i - 1];
+  Some(p0.y + (x - p0.x) / (p1.x - p0.x) * (p1.y - p0.y))
+}
+
+/// x of the latest crossing of `level` on `edge` by the points `pts`, sorted by x, among the
+/// pairs of neighbours whose second point has x ≤ `until`. Between p0 and p1, Rising is
+/// p0.y < level ≤ p1.y, Falling is p0.y > level ≥ p1.y, Either is one of the two; the x is
+/// interpolated linearly (p1.x when p0.x == p1.x).
+fn crossing(pts: &[PlotPoint], level: f64, edge: Edge, until: f64) -> Option<f64> {
+  let end = pts.partition_point(|p| p.x <= until);
+  // shortcut: scans back to the start when nothing crosses, O(n) per frame; bound the scan if huge series stall.
+  for i in (1..end).rev() {
+    let (p0, p1) = (pts[i - 1], pts[i]);
+    let rising = p0.y < level && level <= p1.y;
+    let falling = p0.y > level && level >= p1.y;
+    let hit = match edge {
+      Edge::Rising => rising,
+      Edge::Falling => falling,
+      Edge::Either => rising || falling,
+    };
+    if hit {
+      if p0.x == p1.x {
+        return Some(p1.x);
+      }
+      return Some(p0.x + (level - p0.y) / (p1.y - p0.y) * (p1.x - p0.x));
+    }
+  }
+  None
+}
+
+/// The entries of the legend while cursors are placed. `series` are as drawn (log10 on a log
+/// axis, see [`log_series`]); shown values are unlogged with [`unlog`] and written with [`sig4`].
+fn legend_rows(cursors: &Cursors, series: &[Series], logs: [bool; 2]) -> Vec<LegendRow> {
+  let [c1, c2] = cursors.at;
+  if c1.is_none() && c2.is_none() {
+    return Vec::new();
+  }
+  let ux = |v: f64| unlog(v, logs[0]);
+  let uy = |v: f64| unlog(v, logs[1]);
+  let dx = match (c1, c2) {
+    (Some([x1, _]), Some([x2, _])) => Some(ux(x2) - ux(x1)),
+    _ => None,
+  };
+  let mut rows = Vec::new();
+  if let Some([x1, y1]) = c1 {
+    let small = cursors
+      .trigger
+      .iter()
+      .map(|t| {
+        let glyph = match t.edge {
+          Edge::Rising => "⏶",
+          Edge::Falling => "⏷",
+          Edge::Either => "⏶⏷",
+        };
+        let wait = if cursors.stopped {
+          " · stopped"
+        } else if cursors.waiting {
+          " · waiting"
+        } else {
+          ""
+        };
+        format!("trigger {} {} {}{wait}", t.series, glyph, sig4(uy(y1)))
+      })
+      .collect();
+    rows.push(LegendRow {
+      id: None,
+      color: CURSOR_COLORS[0],
+      text: format!("C1  x = {}", sig4(ux(x1))),
+      small,
+    });
+  }
+  if let Some([x2, _]) = c2 {
+    let small = dx
+      .map(|dx| vec![format!("Δx {}  1/Δx {}", sig4(dx), sig4(1.0 / dx))])
+      .unwrap_or_default();
+    rows.push(LegendRow {
+      id: None,
+      color: CURSOR_COLORS[1],
+      text: format!("C2  x = {}", sig4(ux(x2))),
+      small,
+    });
+  }
+  for (j, s) in series.iter().enumerate() {
+    let pts = s.points.as_slices().0;
+    let mut parts = Vec::new();
+    let mut ys = [None; 2];
+    for (i, c) in [c1, c2].into_iter().enumerate() {
+      let Some([x, _]) = c else { continue };
+      ys[i] = if s.sorted { value_at(pts, x) } else { None };
+      let v = ys[i].map_or("–".to_string(), |y| sig4(uy(y)));
+      parts.push(format!("C{} {}", i + 1, v));
+    }
+    let mut small = Vec::new();
+    if !parts.is_empty() {
+      small.push(parts.join("  "));
+    }
+    if let (Some(dx), Some(y1), Some(y2)) = (dx, ys[0], ys[1]) {
+      let dy = uy(y2) - uy(y1);
+      small.push(format!("Δy {}  m {}", sig4(dy), sig4(dy / dx)));
+    }
+    rows.push(LegendRow {
+      // The id egui_plot gives an item named `s.name`: `Id::new(&name)` hashes as the str does.
+      id: Some(egui::Id::new(s.name.as_str())),
+      color: palette(j),
+      text: s.name.clone(),
+      small,
+    });
+  }
+  rows
+}
+
+/// Where the screen x `x` lies across the plot `frame`, as a fraction of its width from the left.
+fn view_fraction(frame: &egui::Rect, x: f32) -> f64 {
+  f64::from((x - frame.left()) / frame.width().max(1.0))
+}
+
+/// The cursors `at` with their x in drawn coordinates, in the view of `transform`.
+fn cursors_in_view(
+  at: [Option<[f64; 2]>; 2],
+  transform: &egui_plot::PlotTransform,
+) -> [Option<[f64; 2]>; 2] {
+  let (min, max) = (transform.bounds().min()[0], transform.bounds().max()[0]);
+  at.map(|c| c.map(|[f, y]| [min + f * (max - min), y]))
+}
+
+/// The line of `cursors` nearest to the screen point `pointer`, if within [`CURSOR_GRAB`] points
+/// of it: a cursor line, or the level line while a trigger is set. `transform` is the plot's, as
+/// it was drawn.
+fn grab_line(
+  cursors: &Cursors,
+  transform: &egui_plot::PlotTransform,
+  pointer: egui::Pos2,
+) -> Option<Grab> {
+  let frame = transform.frame();
+  let lines = cursors.at.iter().enumerate().filter_map(|(i, c)| {
+    let [f, _] = (*c)?;
+    let d = (frame.left() + f as f32 * frame.width() - pointer.x).abs();
+    Some((Grab::Cursor(i), d))
+  });
+  let level = cursors.trigger.as_ref().and(cursors.at[0]).map(|[_, y]| {
+    (
+      Grab::Level,
+      (transform.position_from_point_y(y) - pointer.y).abs(),
+    )
+  });
+  lines
+    .chain(level)
+    .filter(|(_, d)| *d <= CURSOR_GRAB)
+    .min_by(|a, b| a.1.total_cmp(&b.1))
+    .map(|(grab, _)| grab)
+}
+
+/// Draws the legend `rows` of the cursors in `corner` of the plot `frame`, as egui_plot draws its
+/// own: a click on a series row shows or hides the series in the plot `plot_id`.
+fn cursor_legend(
+  ui: &mut egui::Ui,
+  frame: egui::Rect,
+  corner: Corner,
+  rows: &[LegendRow],
+  plot_id: egui::Id,
+) {
+  let ctx = ui.ctx().clone();
+  let memory = egui_plot::PlotMemory::load(&ctx, plot_id);
+  let (main_dir, align) = match corner {
+    Corner::RightTop => (egui::Direction::TopDown, egui::Align::RIGHT),
+    Corner::RightBottom => (egui::Direction::BottomUp, egui::Align::RIGHT),
+    Corner::LeftTop => (egui::Direction::TopDown, egui::Align::LEFT),
+    Corner::LeftBottom => (egui::Direction::BottomUp, egui::Align::LEFT),
+  };
+  let layout = egui::Layout::from_main_dir_and_cross_align(main_dir, align);
+  let mut legend_ui = ui.new_child(
+    egui::UiBuilder::new()
+      .max_rect(frame.shrink(4.0))
+      .layout(layout),
+  );
+  let visuals = legend_ui.visuals().clone();
+  let background = egui::Frame {
+    inner_margin: egui::vec2(8.0, 4.0).into(),
+    corner_radius: visuals.window_corner_radius,
+    shadow: egui::Shadow::NONE,
+    fill: visuals.extreme_bg_color,
+    stroke: visuals.window_stroke(),
+    ..Default::default()
+  }
+  .multiply_with_opacity(0.75);
+  let mut clicked = None;
+  background.show(&mut legend_ui, |ui| {
+    // Rows run top to bottom in both halves of the plot.
+    ui.with_layout(egui::Layout::top_down(align), |ui| {
+      // The small rows belong to the row above them, so they sit close.
+      ui.spacing_mut().item_spacing.y = 1.0;
+      for row in rows {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let galley = ui
+          .painter()
+          .layout_no_wrap(row.text.clone(), font, ui.visuals().text_color());
+        let size = galley.size().y;
+        let spacing = size / 5.0;
+        let sense = if row.id.is_some() {
+          egui::Sense::click()
+        } else {
+          egui::Sense::hover()
+        };
+        let (rect, response) =
+          ui.allocate_exact_size(egui::vec2(size + spacing + galley.size().x, size), sense);
+        let style = *ui.style().interact(&response);
+        let painter = ui.painter();
+        let centre = egui::pos2(rect.left() + size / 2.0, rect.center().y);
+        painter.circle(centre, size * 0.35, style.bg_fill, style.bg_stroke);
+        let shown = row.id.is_none_or(|id| {
+          !memory
+            .as_ref()
+            .is_some_and(|m| m.hidden_items.contains(&id))
+        });
+        if shown {
+          painter.circle_filled(centre, size * 0.25, row.color);
+        }
+        let text_at = egui::pos2(rect.left() + size + spacing, rect.center().y - size / 2.0);
+        painter.galley(text_at, galley, style.text_color());
+        if response.clicked_by(egui::PointerButton::Primary) {
+          clicked = row.id;
+        }
+        for line in &row.small {
+          ui.horizontal(|ui| {
+            ui.add_space(size + spacing);
+            ui.label(egui::RichText::new(line).small());
+          });
+        }
+      }
+    });
+  });
+  if let (Some(id), Some(mut mem)) = (clicked, memory) {
+    if !mem.hidden_items.remove(&id) {
+      mem.hidden_items.insert(id);
+    }
+    mem.store(&ctx, plot_id);
+  }
+}
+
 /// What a right click on a plot freezes for the copy menu: the cursor, and the data point the
 /// hover snapped to, if any. A snapped point copies its sample as pushed, found in `st`; the
 /// cursor has none, so it is `10^v` on a log axis. `logs` says which axes are logarithmic.
@@ -719,6 +1058,10 @@ fn copy_snapshot<R>(
   logs: [bool; 2],
 ) -> CopyMenu {
   let cursor = response.transform.value_from_position(at);
+  let trigger_series = snapped
+    .as_ref()
+    .filter(|(name, _)| st.series.iter().any(|s| s.name == *name && s.sorted))
+    .map(|(name, _)| name.clone());
   let point = snapped.map(|(series, drawn)| {
     let [x, y] = sample_at(st, &series, drawn, logs)
       .unwrap_or([unlog(drawn[0], logs[0]), unlog(drawn[1], logs[1])]);
@@ -728,17 +1071,21 @@ fn copy_snapshot<R>(
     at,
     point,
     cursor: [unlog(cursor.x, logs[0]), unlog(cursor.y, logs[1])],
+    place: [view_fraction(response.transform.frame(), at.x), cursor.y],
+    trigger_series,
   }
 }
 
 /// Shows the copy menu `menu` over the plot `response`, while it is open. Returns the text of the
-/// button clicked, if one was: "x,y" at full precision.
+/// button clicked, if one was: "x,y" at full precision. `cursors` is given by the x–y plot only,
+/// where the menu also places and removes the cursors and sets the trigger.
 fn copy_menu_items(
   response: &egui::Response,
   menu: &CopyMenu,
   open: bool,
   legend: &mut bool,
   corner: &mut Corner,
+  cursors: Option<&mut Cursors>,
 ) -> Option<String> {
   let mut copied = None;
   let mut popup = egui::Popup::context_menu(response).id(copy_menu_id());
@@ -762,6 +1109,51 @@ fn copy_menu_items(
     {
       copied = Some(format!("{x},{y}"));
       ui.close();
+    }
+    if let Some(cursors) = cursors {
+      let Cursors {
+        at,
+        trigger,
+        dragging,
+        ..
+      } = cursors;
+      ui.separator();
+      if ui.button("Cursor C1 here").clicked() {
+        at[0] = Some(menu.place);
+        ui.close();
+      }
+      if ui.button("Cursor C2 here").clicked() {
+        at[1] = Some(menu.place);
+        ui.close();
+      }
+      if at.iter().any(Option::is_some) && ui.button("Remove cursors").clicked() {
+        *at = [None; 2];
+        *trigger = None;
+        *dragging = None;
+        ui.close();
+      }
+      if let Some(series) = &menu.trigger_series {
+        ui.menu_button(format!("Trigger on {series}"), |ui| {
+          for (edge, label) in [
+            (Edge::Rising, "⏶ Rising"),
+            (Edge::Falling, "⏷ Falling"),
+            (Edge::Either, "⏶⏷ Either"),
+          ] {
+            if ui.button(label).clicked() {
+              at[0] = Some(menu.place);
+              *trigger = Some(Trigger {
+                series: series.clone(),
+                edge,
+              });
+              ui.close();
+            }
+          }
+        });
+      }
+      if trigger.is_some() && ui.button("Trigger off").clicked() {
+        *trigger = None;
+        ui.close();
+      }
     }
     ui.separator();
     ui.checkbox(legend, "Legend");
@@ -855,12 +1247,20 @@ impl PlotApp {
       dropped: 0,
       view3d: View3d::default(),
       copy_menu: None,
+      cursors: Cursors::default(),
       copy_note: None,
     }
   }
 
   /// Draws the window: the settings panel, then the plot and the note of a copy.
   fn draw(&mut self, ui: &mut egui::Ui) {
+    // Space toggles follow, so that it stops and runs the view. Consumed first, so that it does not
+    // also press a focused button; a text field keeps it.
+    if !ui.ctx().text_edit_focused()
+      && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+    {
+      self.follow_request = Some(!self.follow);
+    }
     self.side_panel(ui);
     self.mapping_strip(ui);
     self.plot(ui);
@@ -1135,6 +1535,8 @@ impl PlotApp {
     });
     if self.log != before {
       self.fit_request = true;
+      // The cursors are in drawn coordinates, which a change of scale makes wrong.
+      self.cursors = Cursors::default();
     }
   }
 
@@ -1267,7 +1669,7 @@ impl PlotApp {
       }
       ui.label(
         egui::RichText::new(
-          "drag/scroll: pan · ⌘/Ctrl+scroll: zoom · right-drag: box zoom · double-click: fit",
+          "drag/scroll: pan · ⌘/Ctrl+scroll: zoom · right-drag: box zoom · double-click: fit · space: stop/run",
         )
         .small()
         .weak(),
@@ -1300,6 +1702,9 @@ impl PlotApp {
     let fit = std::mem::take(&mut self.fit_request);
     let toggle = self.follow_request.take();
     let request = if fit { Some(true) } else { toggle };
+    if let Some(on) = request {
+      self.cursors.stopped = !on;
+    }
     match st.kind {
       Kind::Xy => self.xy_plot(ui, &st, request),
       Kind::Hist => self.hist_plot(ui, &st, request),
@@ -1322,6 +1727,56 @@ impl PlotApp {
     // The copy menu shows the values that the hover label would, so the label waits for it.
     let menu_open = egui::Popup::is_id_open(ui.ctx(), copy_menu_id());
 
+    // A press on a cursor grabs it, and the held button moves it. The transform is last frame's,
+    // which is the one the pointer was on.
+    let plot_id = egui::Id::new(XY_PLOT_ID);
+    let last = egui_plot::PlotMemory::load(ui.ctx(), plot_id).map(|m| m.transform());
+    let (pressed, down, pointer) = ui.input(|i| {
+      (
+        i.pointer.primary_pressed(),
+        i.pointer.primary_down(),
+        i.pointer.interact_pos(),
+      )
+    });
+    if !down {
+      self.cursors.dragging = None;
+    }
+    // The pointer shape over a line, set after the plot, whose own shape it replaces.
+    let mut icon = None;
+    if let (Some(t), Some(p)) = (&last, pointer) {
+      let inside = t.frame().contains(p);
+      let over = (inside && !menu_open)
+        .then(|| grab_line(&self.cursors, t, p))
+        .flatten();
+      // A press on the copy menu, drawn over the plot, grabs nothing.
+      if pressed {
+        self.cursors.dragging = over;
+      }
+      match self.cursors.dragging {
+        Some(Grab::Cursor(i)) => {
+          if let Some(c) = &mut self.cursors.at[i] {
+            c[0] = view_fraction(t.frame(), p.x).clamp(0.0, 1.0);
+          }
+        }
+        Some(Grab::Level) => {
+          if let Some(c) = &mut self.cursors.at[0] {
+            c[1] = t.value_from_position(p).y;
+          }
+        }
+        None => {}
+      }
+      icon = self.cursors.dragging.or(over).map(Grab::icon);
+    }
+    let dragging = self.cursors.dragging.is_some();
+    let triggered = self.cursors.trigger.is_some();
+    // The locals the plot closure works on: it cannot borrow self.
+    let cursors_at = self.cursors.at;
+    let trigger = self.cursors.trigger.clone();
+    // With cursors placed, their legend replaces the egui one.
+    let custom = legend && cursors_at.iter().any(Option::is_some);
+    let mut waiting = false;
+    let stopped = self.cursors.stopped;
+
     egui::CentralPanel::default().show(ui, |ui| {
       // The data point the hover snaps to in this frame: the formatter runs only while hovering.
       let snapped = RefCell::new(None);
@@ -1329,6 +1784,8 @@ impl PlotApp {
       let mut plot = Plot::new(XY_PLOT_ID)
         .id(egui::Id::new(XY_PLOT_ID))
         .show_grid(grid)
+        // A drag over a cursor moves the cursor, and a trigger holds the x of the view.
+        .allow_drag([!dragging && !triggered, !dragging])
         .label_formatter(move |pos| {
           *snapped_ref.borrow_mut() = match pos {
             HoverPosition::NearDataPoint {
@@ -1340,7 +1797,7 @@ impl PlotApp {
           };
           (!menu_open).then(|| hover_text(pos, [log_x, log_y]))
         });
-      if legend {
+      if legend && !custom {
         plot = plot.legend(Legend::default().position(corner));
       }
       if log_x {
@@ -1367,7 +1824,35 @@ impl PlotApp {
         // decimates for the new view.
         let auto = apply_follow(plot_ui, request);
         let view = plot_ui.plot_bounds();
-        let (min, max) = (view.min(), view.max());
+        let (mut min, mut max) = (view.min(), view.max());
+        // With a trigger, the view moves so that the latest crossing lies at the x of C1, and
+        // its right side stays filled with data. Without a crossing, or stopped, the view holds.
+        if !stopped
+          && let Some(t) = &trigger
+          && let Some([f, level]) = cursors_at[0]
+          && let Some(s) = series.iter().find(|s| s.name == t.series && s.sorted)
+        {
+          let pts = s.points.as_slices().0;
+          let w = max[0] - min[0];
+          let a = f * w;
+          let last_x = pts.last().map_or(f64::NEG_INFINITY, |p| p.x);
+          if let Some(tx) = crossing(pts, level, t.edge, last_x - (w - a)) {
+            let x0 = tx - a;
+            plot_ui.set_plot_bounds_x(x0..=x0 + w);
+            (min[0], max[0]) = (x0, x0 + w);
+          } else {
+            // A following view is wider than its data, so no window fits: hold it until zoomed.
+            if auto.x {
+              plot_ui.set_plot_bounds_x(min[0]..=max[0]);
+            }
+            waiting = true;
+          }
+        }
+        // Decimation keeps to the view the trigger sets, so it does not use the data extent.
+        let mut decimate = auto;
+        if trigger.is_some() {
+          decimate.x = false;
+        }
         // One line bucket per physical pixel column; one point per cell of
         // `radius` points, about the area a marker covers.
         let ppp = plot_ui.ctx().pixels_per_point();
@@ -1396,7 +1881,7 @@ impl PlotApp {
         // lines (same name, so still one legend entry) so that no line bridges the gap.
         for (i, s) in series.iter().enumerate().filter(|(_, s)| as_line(s)) {
           let pts = s.points.as_slices().0;
-          let range = big(s).then(|| decimation_range(pts, s.sorted, auto, min, max));
+          let range = big(s).then(|| decimation_range(pts, s.sorted, decimate, min, max));
           for run in runs(pts, starts.get(i).map_or(&[], Vec::as_slice)) {
             let line = match range {
               Some([x0, x1, _, _]) => {
@@ -1421,7 +1906,7 @@ impl PlotApp {
         for (i, s) in series.iter().enumerate().filter(|(_, s)| as_points(s)) {
           let pts = s.points.as_slices().0;
           let points = if big(s) {
-            let [x0, x1, y0, y1] = decimation_range(pts, s.sorted, auto, min, max);
+            let [x0, x1, y0, y1] = decimation_range(pts, s.sorted, decimate, min, max);
             let kept = decimate_points(pts, x0, x1, y0, y1, cols, rows);
             any_decimated = true;
             marks[i] = marks[i].max(kept.len());
@@ -1435,6 +1920,16 @@ impl PlotApp {
             .radius(radius);
           plot_ui.points(points);
         }
+        if let (Some(_), Some([_, level])) = (&trigger, cursors_at[0]) {
+          plot_ui.hline(
+            egui_plot::HLine::new("", level)
+              .id(egui::Id::new("complot_level"))
+              .color(CURSOR_COLORS[0])
+              .width(CURSOR_WIDTH)
+              .style(egui_plot::LineStyle::dashed_loose())
+              .allow_hover(false),
+          );
+        }
         let drawn: usize = marks.iter().sum();
         follow = Some(auto.any());
         decimated = any_decimated.then_some((drawn, total));
@@ -1442,6 +1937,33 @@ impl PlotApp {
 
       if total == 0 {
         paint_waiting(ui, response.response.rect, st, name);
+      }
+      // The cursor lines are painted on screen, so that they stay put while the view moves.
+      let frame = *response.transform.frame();
+      for (i, c) in cursors_at.iter().enumerate() {
+        if let Some([f, _]) = *c {
+          let x = frame.left() + f as f32 * frame.width();
+          ui.painter_at(frame).extend(egui::Shape::dashed_line(
+            &[egui::pos2(x, frame.top()), egui::pos2(x, frame.bottom())],
+            egui::Stroke::new(CURSOR_WIDTH, CURSOR_COLORS[i]),
+            6.0,
+            4.0,
+          ));
+        }
+      }
+      if let Some(icon) = icon {
+        ui.ctx().set_cursor_icon(icon);
+      }
+      if custom {
+        let cursors = Cursors {
+          at: cursors_in_view(cursors_at, &response.transform),
+          trigger: trigger.clone(),
+          dragging: None,
+          waiting,
+          stopped,
+        };
+        let rows = legend_rows(&cursors, series, [log_x, log_y]);
+        cursor_legend(ui, *response.transform.frame(), corner, &rows, plot_id);
       }
       if let Some(at) = right_click_at(ui, &response.response) {
         frozen = Some(copy_snapshot(
@@ -1455,8 +1977,9 @@ impl PlotApp {
       plot_response = Some(response.response);
     });
 
+    self.cursors.waiting = waiting;
     if let Some(response) = &plot_response {
-      self.update_copy_menu(response, frozen);
+      self.update_copy_menu(response, frozen, true);
     }
     if let Some(on) = follow {
       self.follow = on;
@@ -1528,7 +2051,7 @@ impl PlotApp {
     });
 
     if let Some(response) = &plot_response {
-      self.update_copy_menu(response, frozen);
+      self.update_copy_menu(response, frozen, false);
     }
     if let Some(on) = follow {
       self.follow = on;
@@ -1605,7 +2128,8 @@ impl PlotApp {
 
   /// Freezes the copy menu on the right click that gave `frozen`, then shows it over the plot
   /// `response` while it is open. A copy puts its text on the clipboard and starts the note.
-  fn update_copy_menu(&mut self, response: &egui::Response, frozen: Option<CopyMenu>) {
+  /// `xy` is set by the x–y plot, whose menu also edits the cursors.
+  fn update_copy_menu(&mut self, response: &egui::Response, frozen: Option<CopyMenu>, xy: bool) {
     let open = frozen.is_some();
     if let Some(menu) = frozen {
       self.copy_menu = Some(menu);
@@ -1619,6 +2143,7 @@ impl PlotApp {
       open,
       &mut self.legend,
       &mut self.legend_corner,
+      xy.then_some(&mut self.cursors),
     ) {
       self.copy_note = Some(CopyNote {
         at: menu.at,
@@ -2722,13 +3247,20 @@ mod tests {
   }
 
   #[test]
+  fn the_app_icon_decodes() {
+    let icon = app_icon();
+    assert_eq!((icon.width, icon.height), (256, 256));
+    assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+  }
+
+  #[test]
   fn glyphs_are_in_default_fonts() {
     let (ctx, _) = setup("t");
     // Fonts are loaded by the first frame.
     let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
     output.textures_delta.clear();
     let font = egui::FontId::proportional(14.0);
-    for glyph in [HIDE_GLYPH, SHOW_GLYPH, "⌘", "·", "–", "…"] {
+    for glyph in [HIDE_GLYPH, SHOW_GLYPH, "⏶", "⏷", "⌘", "·", "–", "…"] {
       assert!(
         ctx.fonts_mut(|f| f.has_glyphs(&font, glyph)),
         "no glyph for {glyph}"
@@ -2844,6 +3376,8 @@ mod tests {
     let out = whole_settled(&ctx, &mut app, 2);
     assert!(texts_starting(&out, "Copy point").is_empty());
     assert_eq!(texts_starting(&out, "Copy cursor").len(), 1);
+    // Cursors are placed from the x–y plot only.
+    assert!(texts_starting(&out, "Cursor C").is_empty());
 
     let out = click_in(
       &ctx,
@@ -3367,5 +3901,583 @@ mod tests {
         .write_png(&dir.join(file))
         .expect("the PNG is written");
     }
+  }
+
+  /// Points from `(x, y)` pairs.
+  fn pts(xy: &[(f64, f64)]) -> Vec<PlotPoint> {
+    xy.iter().map(|&(x, y)| PlotPoint::new(x, y)).collect()
+  }
+
+  #[test]
+  fn value_at_interpolates_and_bounds() {
+    let p = pts(&[(0.0, 0.0), (1.0, 10.0), (2.0, 20.0)]);
+    assert_eq!(value_at(&p, 1.0), Some(10.0));
+    assert_eq!(value_at(&p, 1.5), Some(15.0));
+    assert_eq!(value_at(&p, 2.5), None);
+    assert_eq!(value_at(&p, -0.5), None);
+    assert_eq!(value_at(&[], 0.0), None);
+  }
+
+  #[test]
+  fn crossing_finds_latest_edge_before_until() {
+    let p = pts(&[(0.0, 0.0), (1.0, 2.0), (2.0, 0.0), (3.0, 2.0), (4.0, 0.0)]);
+    assert_eq!(crossing(&p, 1.0, Edge::Rising, 4.0), Some(2.5));
+    assert_eq!(crossing(&p, 1.0, Edge::Falling, 4.0), Some(3.5));
+    assert_eq!(crossing(&p, 1.0, Edge::Either, 4.0), Some(3.5));
+    assert_eq!(crossing(&p, 1.0, Edge::Rising, 2.9), Some(0.5));
+    assert_eq!(crossing(&p, 5.0, Edge::Either, 4.0), None);
+  }
+
+  #[test]
+  fn legend_rows_show_cursor_values_and_deltas() {
+    let series = vec![Series {
+      name: "a".to_string(),
+      points: VecDeque::from(pts(&[(0.0, 0.0), (1.0, 10.0), (2.0, 20.0)])),
+      sorted: true,
+      ..Default::default()
+    }];
+    let both = Cursors {
+      at: [Some([0.5, 0.0]), Some([1.5, 0.0])],
+      ..Default::default()
+    };
+    let rows = legend_rows(&both, &series, [false, false]);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].text, "C1  x = 0.5");
+    assert_eq!(rows[1].small, vec!["Δx 1  1/Δx 1"]);
+    assert_eq!(rows[2].small, vec!["C1 5  C2 15", "Δy 10  m 10"]);
+    assert_eq!(rows[2].id, Some(egui::Id::new("a")));
+
+    let one = Cursors {
+      at: [Some([0.5, 0.0]), None],
+      ..Default::default()
+    };
+    let rows = legend_rows(&one, &series, [false, false]);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].small, vec!["C1 5"]);
+  }
+
+  #[test]
+  fn legend_rows_mark_unsorted_series_and_trigger() {
+    let mut series = vec![Series {
+      name: "a".to_string(),
+      points: VecDeque::from(pts(&[(0.0, 0.0), (1.0, 10.0)])),
+      sorted: false,
+      ..Default::default()
+    }];
+    let cursors = Cursors {
+      at: [Some([0.5, 3.0]), None],
+      trigger: Some(Trigger {
+        series: "a".to_string(),
+        edge: Edge::Rising,
+      }),
+      ..Default::default()
+    };
+    let rows = legend_rows(&cursors, &series, [false, false]);
+    assert_eq!(rows[0].small, vec!["trigger a ⏶ 3"]);
+    assert_eq!(rows[1].small, vec!["C1 –"]);
+
+    series[0].sorted = true;
+    let rows = legend_rows(&cursors, &series, [false, false]);
+    assert_eq!(rows[1].small, vec!["C1 5"]);
+
+    let none = Cursors::default();
+    assert!(legend_rows(&none, &series, [false, false]).is_empty());
+  }
+
+  /// Places cursor `index` at the plot point (x, y), through the right-click menu of the x–y plot.
+  fn place_cursor(ctx: &egui::Context, app: &mut PlotApp, index: usize, x: f64, y: f64) {
+    let at = plot_transform(ctx, XY_PLOT_ID).position_from_point(&PlotPoint::new(x, y));
+    click_in(ctx, app, at, egui::PointerButton::Secondary);
+    let out = whole_settled(ctx, app, 2);
+    let item = format!("Cursor C{} here", index + 1);
+    click_in(
+      ctx,
+      app,
+      text_starting_at(&out, &item),
+      egui::PointerButton::Primary,
+    );
+    whole_settled(ctx, app, 2);
+  }
+
+  /// Two series "a" as the line of a few points, sorted.
+  fn line_app() -> (egui::Context, PlotApp) {
+    let (ctx, mut app) = app_with(|st| {
+      for (x, y) in [(0.0, 0.0), (1.0, 10.0), (2.0, 20.0), (3.0, 30.0)] {
+        st.push_point("a", Some(x), y, None).unwrap();
+      }
+    });
+    whole_settled(&ctx, &mut app, 3);
+    (ctx, app)
+  }
+
+  /// Cursor `i` of `app` with its x in the data, in the view the plot drew last.
+  fn cursor_at(ctx: &egui::Context, app: &PlotApp, i: usize) -> [f64; 2] {
+    cursors_in_view(app.cursors.at, &plot_transform(ctx, XY_PLOT_ID))[i]
+      .expect("the cursor is placed")
+  }
+
+  #[test]
+  fn cursors_stay_on_screen_while_the_view_follows_the_data() {
+    let (ctx, mut app) = line_app();
+    place_cursor(&ctx, &mut app, 0, 1.5, 15.0);
+    let screen = |ctx: &egui::Context, app: &PlotApp| {
+      plot_transform(ctx, XY_PLOT_ID).position_from_point_x(cursor_at(ctx, app, 0)[0])
+    };
+    let (x_before, at_before) = (cursor_at(&ctx, &app, 0)[0], screen(&ctx, &app));
+    {
+      let mut st = lock(&app.state);
+      for x in 4..8 {
+        st.push_point("a", Some(f64::from(x)), f64::from(x) * 10.0, None)
+          .unwrap();
+      }
+    }
+    let out = whole_settled(&ctx, &mut app, 3);
+    let x_after = cursor_at(&ctx, &app, 0)[0];
+    assert!(
+      x_after > x_before + 1.0,
+      "C1 reads the data now under it: {x_after}"
+    );
+    assert!(
+      (screen(&ctx, &app) - at_before).abs() < 0.5,
+      "C1 keeps its place on screen"
+    );
+    let reading = format!("C1 {}", sig4(x_after * 10.0));
+    assert!(
+      texts_starting(&out, "C1 ").contains(&reading),
+      "the legend reads the new x"
+    );
+  }
+
+  #[test]
+  fn menu_places_cursors_and_the_legend_shows_readouts() {
+    let (ctx, mut app) = line_app();
+    place_cursor(&ctx, &mut app, 0, 0.5, 5.0);
+    place_cursor(&ctx, &mut app, 1, 1.5, 15.0);
+    let [c1, c2] = cursors_in_view(app.cursors.at, &plot_transform(&ctx, XY_PLOT_ID));
+    assert!(c1.is_some_and(|c| (c[0] - 0.5).abs() < 0.05));
+    assert!(c2.is_some_and(|c| (c[0] - 1.5).abs() < 0.05));
+
+    let out = whole_settled(&ctx, &mut app, 2);
+    assert!(!texts_starting(&out, "C1 ").is_empty());
+    assert_eq!(texts_starting(&out, "Δy ").len(), 1);
+    assert_eq!(texts_starting(&out, "Δx ").len(), 1);
+  }
+
+  /// The line app with C1 placed at x = 0.5 and a rising trigger on "a" at the level of C1.
+  fn level_app() -> (egui::Context, PlotApp) {
+    let (ctx, mut app) = line_app();
+    place_cursor(&ctx, &mut app, 0, 0.5, 15.0);
+    app.cursors.trigger = Some(Trigger {
+      series: "a".to_string(),
+      edge: Edge::Rising,
+    });
+    whole_settled(&ctx, &mut app, 3);
+    (ctx, app)
+  }
+
+  /// Screen point of the level line of `app`, at x = 2.5, away from C1.
+  fn on_level(ctx: &egui::Context, app: &PlotApp) -> egui::Pos2 {
+    let level = app.cursors.at[0].expect("C1 is placed")[1];
+    plot_transform(ctx, XY_PLOT_ID).position_from_point(&PlotPoint::new(2.5, level))
+  }
+
+  #[test]
+  fn dragging_the_level_moves_only_the_level() {
+    let (ctx, mut app) = level_app();
+    let [f_before, level_before] = app.cursors.at[0].expect("C1 is placed");
+    let grab = on_level(&ctx, &app);
+    whole_frame(&ctx, &mut app, vec![pointer_moved(grab)]);
+    whole_frame(
+      &ctx,
+      &mut app,
+      vec![pointer_moved(grab), pointer_button(grab, true)],
+    );
+    for i in 1..=5 {
+      whole_frame(
+        &ctx,
+        &mut app,
+        vec![pointer_moved(grab + egui::vec2(0.0, 8.0 * i as f32))],
+      );
+    }
+    let end = grab + egui::vec2(0.0, 40.0);
+    whole_frame(&ctx, &mut app, vec![pointer_button(end, false)]);
+    whole_settled(&ctx, &mut app, 2);
+
+    let [f, level] = app.cursors.at[0].expect("C1 is placed");
+    assert_eq!(f, f_before, "the level line moves no x");
+    let expected = plot_transform(&ctx, XY_PLOT_ID).value_from_position(end).y;
+    assert!(
+      level < level_before,
+      "dragged down, the level drops: {level}"
+    );
+    assert!(
+      (level - expected).abs() < 0.5,
+      "level {level}, expected {expected}"
+    );
+  }
+
+  #[test]
+  fn the_pointer_shows_how_a_line_moves() {
+    let (ctx, mut app) = level_app();
+    let icon = |ctx: &egui::Context, app: &mut PlotApp, at: egui::Pos2| {
+      whole_frame(ctx, app, vec![pointer_moved(at)]);
+      whole_frame(ctx, app, vec![pointer_moved(at)])
+        .platform_output
+        .cursor_icon
+    };
+    let c1 = plot_transform(&ctx, XY_PLOT_ID)
+      .position_from_point(&PlotPoint::new(cursor_at(&ctx, &app, 0)[0], 5.0));
+    assert_eq!(icon(&ctx, &mut app, c1), egui::CursorIcon::ResizeHorizontal);
+    let level = on_level(&ctx, &app);
+    assert_eq!(
+      icon(&ctx, &mut app, level),
+      egui::CursorIcon::ResizeVertical
+    );
+    let away = level + egui::vec2(0.0, 60.0);
+    let shape = icon(&ctx, &mut app, away);
+    assert!(
+      ![
+        egui::CursorIcon::ResizeHorizontal,
+        egui::CursorIcon::ResizeVertical
+      ]
+      .contains(&shape),
+      "no resize pointer away from the lines: {shape:?}"
+    );
+  }
+
+  #[test]
+  fn dragging_a_cursor_moves_it_and_not_the_view() {
+    let (ctx, mut app) = line_app();
+    place_cursor(&ctx, &mut app, 0, 0.5, 5.0);
+    let plot = plot_transform(&ctx, XY_PLOT_ID);
+    let bounds = |plot: &PlotTransform| {
+      let b = plot.bounds();
+      [b.min(), b.max()]
+    };
+    let before = bounds(&plot);
+    let x_before = cursor_at(&ctx, &app, 0)[0];
+
+    let grab = egui::pos2(
+      plot.position_from_point_x(x_before),
+      plot.frame().center().y,
+    );
+    whole_frame(&ctx, &mut app, vec![pointer_moved(grab)]);
+    whole_frame(
+      &ctx,
+      &mut app,
+      vec![pointer_moved(grab), pointer_button(grab, true)],
+    );
+    const STEPS: usize = 6;
+    let shift = 60.0;
+    for i in 1..=STEPS {
+      let pos = grab + egui::vec2(shift * i as f32 / STEPS as f32, 0.0);
+      whole_frame(&ctx, &mut app, vec![pointer_moved(pos)]);
+    }
+    let end = grab + egui::vec2(shift, 0.0);
+    whole_frame(&ctx, &mut app, vec![pointer_button(end, false)]);
+    whole_settled(&ctx, &mut app, 2);
+
+    let per_point = (before[1][0] - before[0][0]) / f64::from(plot.frame().width());
+    let moved = cursor_at(&ctx, &app, 0)[0] - x_before;
+    let expected = shift as f64 * per_point;
+    assert!(
+      (moved - expected).abs() < 0.02 * expected,
+      "C1 moved {moved}, expected {expected}"
+    );
+    let after = bounds(&plot_transform(&ctx, XY_PLOT_ID));
+    for (a, b) in after.iter().flatten().zip(before.iter().flatten()) {
+      assert!(
+        (a - b).abs() < EPS,
+        "the view moved: {after:?} from {before:?}"
+      );
+    }
+    assert_eq!(app.cursors.dragging, None);
+  }
+
+  /// A press of Space, in one frame of the whole window.
+  fn press_space(ctx: &egui::Context, app: &mut PlotApp) -> egui::FullOutput {
+    let key = |pressed| egui::Event::Key {
+      key: egui::Key::Space,
+      physical_key: None,
+      pressed,
+      repeat: false,
+      modifiers: egui::Modifiers::NONE,
+    };
+    whole_frame(ctx, app, vec![key(true), key(false)]);
+    whole_settled(ctx, app, 3)
+  }
+
+  /// Pushes points of sin(x) at x = i·0.05 for i in `range` to series "s".
+  fn push_sine(app: &PlotApp, range: std::ops::Range<i32>) {
+    let mut st = lock(&app.state);
+    for i in range {
+      let x = f64::from(i) * 0.05;
+      st.push_point("s", Some(x), x.sin(), None).unwrap();
+    }
+  }
+
+  #[test]
+  fn space_stops_and_runs_the_view() {
+    let (ctx, mut app) = line_app();
+    assert!(app.follow);
+    press_space(&ctx, &mut app);
+    assert!(!app.follow, "Space stops following");
+    let held = *plot_transform(&ctx, XY_PLOT_ID).bounds();
+    {
+      let mut st = lock(&app.state);
+      st.push_point("a", Some(10.0), 100.0, None).unwrap();
+    }
+    whole_settled(&ctx, &mut app, 3);
+    assert_eq!(
+      *plot_transform(&ctx, XY_PLOT_ID).bounds(),
+      held,
+      "new data does not move it"
+    );
+    press_space(&ctx, &mut app);
+    assert!(app.follow, "Space follows again");
+    assert!(plot_transform(&ctx, XY_PLOT_ID).bounds().max()[0] >= 10.0);
+  }
+
+  #[test]
+  fn space_holds_a_trigger_until_pressed_again() {
+    let (ctx, mut app) = app_with(|_| {});
+    push_sine(&app, 0..400);
+    whole_settled(&ctx, &mut app, 3);
+    // A zoomed x, with y still following, as after a zoom on a running trigger.
+    let id = egui::Id::new(XY_PLOT_ID);
+    let mut memory = PlotMemory::load(&ctx, id).expect("the plot was drawn");
+    memory.set_bounds(egui_plot::PlotBounds::from_min_max([0.0, -1.0], [5.0, 1.0]));
+    memory.auto_bounds = egui::Vec2b::new(false, true);
+    memory.store(&ctx, id);
+    app.cursors.at = [Some([0.1, 0.5]), None];
+    app.cursors.trigger = Some(Trigger {
+      series: "s".to_string(),
+      edge: Edge::Rising,
+    });
+    whole_settled(&ctx, &mut app, 3);
+    assert!(app.follow);
+
+    let out = press_space(&ctx, &mut app);
+    assert!(app.cursors.stopped);
+    assert!(
+      texts_starting(&out, "trigger s")
+        .iter()
+        .any(|t| t.ends_with(" · stopped"))
+    );
+    let held = plot_transform(&ctx, XY_PLOT_ID).bounds().min()[0];
+    push_sine(&app, 400..600);
+    whole_settled(&ctx, &mut app, 3);
+    assert_eq!(
+      plot_transform(&ctx, XY_PLOT_ID).bounds().min()[0],
+      held,
+      "the trigger holds"
+    );
+
+    press_space(&ctx, &mut app);
+    assert!(!app.cursors.stopped);
+    let [cx, level] = cursor_at(&ctx, &app, 0);
+    assert!(
+      cx > held + 5.0,
+      "the trigger runs on to a later crossing, at {cx}"
+    );
+    assert!((cx.sin() - level).abs() < 0.02 && cx.cos() > 0.0);
+  }
+
+  #[test]
+  fn trigger_takes_over_a_following_view() {
+    let (ctx, mut app) = app_with(|st| {
+      for i in 0..400 {
+        let x = i as f64 * 0.05;
+        st.push_point("s", Some(x), x.sin(), None).unwrap();
+      }
+    });
+    whole_settled(&ctx, &mut app, 3);
+    assert!(app.follow, "a new plot follows its data");
+    let (x, y) = (0.55, 0.55f64.sin());
+    let at = plot_transform(&ctx, XY_PLOT_ID).position_from_point(&PlotPoint::new(x, y));
+    click_in(&ctx, &mut app, at, egui::PointerButton::Secondary);
+    let out = whole_settled(&ctx, &mut app, 2);
+    click_in(
+      &ctx,
+      &mut app,
+      text_starting_at(&out, "Trigger on s"),
+      egui::PointerButton::Primary,
+    );
+    let out = whole_settled(&ctx, &mut app, 2);
+    click_in(
+      &ctx,
+      &mut app,
+      text_on_top_at(&out, "⏶ Rising"),
+      egui::PointerButton::Primary,
+    );
+    whole_settled(&ctx, &mut app, 5);
+    let memory = PlotMemory::load(&ctx, egui::Id::new(XY_PLOT_ID)).expect("the plot was drawn");
+    assert!(
+      !memory.auto_bounds.x,
+      "the trigger holds x instead of following"
+    );
+    assert!(
+      app.cursors.waiting,
+      "no window fits a view wider than the data"
+    );
+    let [cx, level] = cursor_at(&ctx, &app, 0);
+    assert!(
+      (cx.sin() - level).abs() < 0.02 && cx.cos() > 0.0,
+      "C1 at {cx} is no rising crossing of {level}"
+    );
+    let bounds = *plot_transform(&ctx, XY_PLOT_ID).bounds();
+    let before = bounds.min()[0];
+    // Zooming in narrows the window; the next frames anchor it on a later crossing.
+    let id = egui::Id::new(XY_PLOT_ID);
+    let mut memory = PlotMemory::load(&ctx, id).expect("the plot was drawn");
+    memory.set_bounds(egui_plot::PlotBounds::from_min_max(
+      [before, -1.0],
+      [before + 5.0, 1.0],
+    ));
+    memory.store(&ctx, id);
+    whole_settled(&ctx, &mut app, 3);
+    let [later, _] = cursor_at(&ctx, &app, 0);
+    assert!(!app.cursors.waiting);
+    assert!(
+      later > cx && (later.sin() - level).abs() < 0.02 && later.cos() > 0.0,
+      "C1 at {later}"
+    );
+  }
+
+  #[test]
+  fn trigger_holds_the_crossing_at_the_cursor() {
+    let (ctx, mut app) = app_with(|st| {
+      for i in 0..400 {
+        let x = i as f64 * 0.05;
+        st.push_point("s", Some(x), x.sin(), None).unwrap();
+      }
+    });
+    whole_settled(&ctx, &mut app, 3);
+    // A trigger needs a view narrower than the data, as a zoomed scope has: x in 0..5, fixed.
+    let id = egui::Id::new(XY_PLOT_ID);
+    let mut memory = PlotMemory::load(&ctx, id).expect("the plot was drawn");
+    memory.set_bounds(egui_plot::PlotBounds::from_min_max([0.0, -1.0], [5.0, 1.0]));
+    memory.auto_bounds = egui::Vec2b::new(false, false);
+    memory.store(&ctx, id);
+    whole_settled(&ctx, &mut app, 2);
+
+    // A data point on the rising slope, at y = sin(0.55), so that the hover snaps to it.
+    let (x, y) = (0.55, 0.55f64.sin());
+    let at = plot_transform(&ctx, XY_PLOT_ID).position_from_point(&PlotPoint::new(x, y));
+    click_in(&ctx, &mut app, at, egui::PointerButton::Secondary);
+    let out = whole_settled(&ctx, &mut app, 2);
+    click_in(
+      &ctx,
+      &mut app,
+      text_starting_at(&out, "Trigger on s"),
+      egui::PointerButton::Primary,
+    );
+    let out = whole_settled(&ctx, &mut app, 2);
+    click_in(
+      &ctx,
+      &mut app,
+      text_on_top_at(&out, "⏶ Rising"),
+      egui::PointerButton::Primary,
+    );
+    whole_settled(&ctx, &mut app, 5);
+    assert_eq!(
+      app.cursors.trigger,
+      Some(Trigger {
+        series: "s".to_string(),
+        edge: Edge::Rising,
+      })
+    );
+
+    let data: Vec<PlotPoint> = (0..400)
+      .map(|i| {
+        let x = i as f64 * 0.05;
+        PlotPoint::new(x, x.sin())
+      })
+      .collect();
+    let [cx, level] = cursor_at(&ctx, &app, 0);
+    let y = value_at(&data, cx).expect("C1 is inside the data");
+    assert!(
+      (y - level).abs() < 0.02,
+      "{y} at {cx} is not the level {level}"
+    );
+    assert!(cx.cos() > 0.0, "{cx} is not on a rising slope");
+
+    // The data goes on, the view holds, and the trigger moves to a later crossing.
+    {
+      let mut st = lock(&app.state);
+      for i in 400..500 {
+        let x = i as f64 * 0.05;
+        st.push_point("s", Some(x), x.sin(), None).unwrap();
+      }
+    }
+    whole_settled(&ctx, &mut app, 5);
+    let later = cursor_at(&ctx, &app, 0)[0];
+    assert!(later > cx, "C1 stayed at {cx}, now {later}");
+    let data: Vec<PlotPoint> = (0..500)
+      .map(|i| {
+        let x = i as f64 * 0.05;
+        PlotPoint::new(x, x.sin())
+      })
+      .collect();
+    let y = value_at(&data, later).expect("C1 is inside the data");
+    assert!(
+      (y - level).abs() < 0.02,
+      "{y} at {later} is not the level {level}"
+    );
+  }
+
+  #[test]
+  fn clicking_a_series_in_the_cursor_legend_hides_it() {
+    let (ctx, mut app) = line_app();
+    place_cursor(&ctx, &mut app, 0, 0.5, 5.0);
+    let out = whole_settled(&ctx, &mut app, 2);
+    click_in(
+      &ctx,
+      &mut app,
+      text_on_top_at(&out, "a"),
+      egui::PointerButton::Primary,
+    );
+    let hidden = PlotMemory::load(&ctx, egui::Id::new(XY_PLOT_ID))
+      .expect("the plot was drawn")
+      .hidden_items;
+    assert!(hidden.contains(&egui::Id::new("a")));
+  }
+
+  #[test]
+  #[ignore = "writes PNG files: set COMPLOT_SNAPSHOT_DIR and run with --ignored"]
+  fn cursors_snapshot() {
+    let Some(dir) = std::env::var_os("COMPLOT_SNAPSHOT_DIR").map(std::path::PathBuf::from) else {
+      return;
+    };
+    let (ctx, mut app) = app_with(|st| {
+      for i in 0..300 {
+        let t = i as f64 * 0.05;
+        st.push_point("sine", Some(t), t.sin(), None).unwrap();
+        st.push_point("cosine", Some(t), t.cos(), None).unwrap();
+      }
+    });
+    let mut renderer = crate::snapshot::Renderer::default();
+    for _ in 0..3 {
+      frame_at_2x(&ctx, &mut renderer, &mut app, Vec::new());
+    }
+    // Zoom to x in 0..8 with the view fixed, as a scope is, so that the trigger holds a window.
+    let id = egui::Id::new(XY_PLOT_ID);
+    let mut memory = PlotMemory::load(&ctx, id).expect("the plot was drawn");
+    memory.set_bounds(egui_plot::PlotBounds::from_min_max([0.0, -1.2], [8.0, 1.2]));
+    memory.auto_bounds = egui::Vec2b::new(false, false);
+    memory.store(&ctx, id);
+    app.cursors.at = [Some([0.125, 0.8415]), Some([0.55, -0.8797])];
+    app.cursors.trigger = Some(Trigger {
+      series: "sine".to_string(),
+      edge: Edge::Rising,
+    });
+    let mut last = None;
+    for _ in 0..30 {
+      last = Some(frame_at_2x(&ctx, &mut renderer, &mut app, Vec::new()));
+    }
+    renderer
+      .render(&ctx, last.expect("frames ran"))
+      .write_png(&dir.join("cursors.png"))
+      .expect("the PNG is written");
   }
 }

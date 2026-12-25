@@ -248,11 +248,26 @@ swaps, and with `--by`, every plot the stream has reached so far.
 ## The window
 
 Drag or scroll to pan, Ctrl/⌘+scroll or pinch to zoom, right-drag to
-box-zoom, double-click to fit. Hovering shows the coordinates of the nearest
+box-zoom, double-click to fit. Space toggles follow, to stop the view on the
+data and run it again; with a trigger, it holds the trigger too. Hovering shows the coordinates of the nearest
 point; a right click opens a small menu that copies either that point or the
 cursor position to the clipboard, as `x,y` at full precision (real values, also
-on log axes). The side panel (collapsible with ⏴) holds the
-few graphical settings:
+on log axes).
+
+**Cursors and trigger (x–y plot).** The same menu places cursor C1 or C2 at the
+click; drag a cursor line to move it. As on an oscilloscope, a cursor keeps its
+place on screen while the view moves (following the data, triggering or
+zooming), and reads the data now under it. The legend then
+lists, under each series, its values at the cursors and, with both, Δy and the
+slope m = Δy/Δx (Δx and 1/Δx under C2). Right-click on a series to trigger on
+it: rising, falling or either crossing of the level at C1, drawn as a
+horizontal line that you drag to change the level. The view then holds
+the latest crossing at C1, with a full window of data after it. Zoom x first
+(Ctrl/⌘+scroll): a view that fits all the data has no room after any crossing,
+and the legend shows the trigger as *waiting*. `scripts/scope.sh` streams two
+periodic signals to try it.
+
+The side panel (collapsible with ⏴) holds the few graphical settings:
 
 - **Kind**: x–y, histogram or 3D (3D is greyed out until every series has z).
 - **All series** and **Series**: the geometry of every series at once, or of

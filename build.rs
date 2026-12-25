@@ -27,7 +27,26 @@ fn main() {
     "cargo:rustc-env=COMPLOT_TARGET={}",
     env::var("TARGET").expect("set by cargo")
   );
+  windows_icon();
 }
+
+/// Makes assets/icon.ico the file icon of the Windows executable, so that complot stays a single
+/// file with its icon. The window icon is compiled in by gui.rs, on every platform.
+#[cfg(windows)]
+fn windows_icon() {
+  if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    return;
+  }
+  println!("cargo:rerun-if-changed=assets/icon.ico");
+  winresource::WindowsResource::new()
+    .set_icon("assets/icon.ico")
+    .compile()
+    .expect("the icon resource compiles");
+}
+
+/// Only a Windows host builds the Windows icon resource: complot is not cross-built for Windows.
+#[cfg(not(windows))]
+fn windows_icon() {}
 
 /// Trims an env value and drops a leading `v`; `None` if nothing is left.
 fn clean_env(raw: &str) -> Option<String> {
